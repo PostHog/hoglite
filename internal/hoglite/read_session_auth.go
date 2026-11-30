@@ -6,7 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -105,36 +107,76 @@ func (readSessionGrant) String() string   { return "read-session-grant(redacted)
 func (readSessionGrant) GoString() string { return "read-session-grant(redacted)" }
 
 type readSessionClaims struct {
-	subject        string
-	org            string
-	catalog        string
-	backend        string
-	tenant         string
-	predicates     map[string]map[string]string
-	predicateField string
-	predicateValue int64
-	manifestBucket string
-	manifestRegion string
-	manifestKey    string
-	writable       bool
-	creds          readSessionCredentials
-	grants         []readSessionGrant
+	subject         string
+	org             string
+	catalog         string
+	backend         string
+	tenant          string
+	predicates      map[string]map[string]string
+	predicateField  string
+	predicateValues []int64
+	manifestBucket  string
+	manifestRegion  string
+	manifestKey     string
+	writable        bool
+	creds           readSessionCredentials
+	grants          []readSessionGrant
 }
 
 type readSessionAuthority struct {
-	authority      *scopedNamespaceAuthority
-	predicateField string
-	predicateValue int64
-	writable       bool
-	creds          readSessionCredentials
-	grants         []readSessionGrant
+	authority       *scopedNamespaceAuthority
+	predicateField  string
+	predicateValues []int64
+	writable        bool
+	creds           readSessionCredentials
+	grants          []readSessionGrant
 }
 
-func (a *readSessionAuthority) containmentPredicate() (string, int64, bool) {
-	if a == nil || a.predicateField == "" || a.predicateValue <= 0 || !a.authority.permits(a.predicateField, a.predicateValue) {
-		return "", 0, false
+const readSessionMaxTeams = 200
+
+// containmentSQL returns a SQL predicate and bind args matching namespaces visible
+// to this session: org-scoped (contained_field IS NULL AND contained_value IS NULL)
+// or contained by one of the session's verified predicate values.
+func (a *readSessionAuthority) containmentSQL(alias string) (string, []any, bool) {
+	if a == nil || a.predicateField == "" || len(a.predicateValues) == 0 {
+		return "", nil, false
 	}
-	return a.predicateField, a.predicateValue, true
+	for _, v := range a.predicateValues {
+		if v <= 0 || !a.authority.permits(a.predicateField, v) {
+			return "", nil, false
+		}
+	}
+	prefix := ""
+	if alias != "" {
+		prefix = alias + "."
+	}
+	placeholders := make([]string, len(a.predicateValues))
+	args := make([]any, 0, 1+len(a.predicateValues))
+	args = append(args, a.predicateField)
+	for i, v := range a.predicateValues {
+		placeholders[i] = "?"
+		args = append(args, v)
+	}
+	clause := fmt.Sprintf(
+		"((%scontained_field IS NULL AND %scontained_value IS NULL) OR (%scontained_field = ? COLLATE BINARY AND typeof(%scontained_value) = 'integer' AND %scontained_value IN (%s)))",
+		prefix, prefix, prefix, prefix, prefix, strings.Join(placeholders, ","),
+	)
+	return clause, args, true
+}
+
+// decodeNamespaceContainment validates (contained_field, contained_value) from SQLite:
+// both nil represents an org-scoped namespace; otherwise it must match this session's
+// verified predicate authority.
+func (a *readSessionAuthority) decodeNamespaceContainment(rawField, rawValue any) (*scopedNamespaceContainment, bool) {
+	if rawField == nil && rawValue == nil {
+		return nil, true
+	}
+	field, fieldOK := rawField.(string)
+	value, valueOK := rawValue.(int64)
+	if !fieldOK || !valueOK || field == "" || value <= 0 || field != a.predicateField || !a.authority.permits(field, value) {
+		return nil, false
+	}
+	return &scopedNamespaceContainment{Field: field, Value: value}, true
 }
 
 const (
@@ -389,12 +431,12 @@ func (a *JWTAuth) verifyReadSession(ctx context.Context, raw, tenant, catalog st
 		return nil, errUnsupportedAuthority
 	}
 	return &readSessionAuthority{
-		authority:      &scopedNamespaceAuthority{predicates: claims.predicates},
-		predicateField: claims.predicateField,
-		predicateValue: claims.predicateValue,
-		writable:       claims.writable,
-		creds:          claims.creds,
-		grants:         claims.grants,
+		authority:       &scopedNamespaceAuthority{predicates: claims.predicates, allowUncontained: true},
+		predicateField:  claims.predicateField,
+		predicateValues: claims.predicateValues,
+		writable:        claims.writable,
+		creds:           claims.creds,
+		grants:          claims.grants,
 	}, nil
 }
 
@@ -545,7 +587,7 @@ func (p *readSessionProfile) validate(payload map[string]json.RawMessage, now in
 	if !ok || !requireSingleReadMap(payload["remote_schemas"], "team") {
 		return invalid()
 	}
-	teamKey, teamValue, ok := validateReadSessionPredicate(payload["prd"], writable)
+	teamPerms, teamValues, ok := validateReadSessionPredicate(payload["prd"], writable)
 	if !ok {
 		return invalid()
 	}
@@ -583,25 +625,21 @@ func (p *readSessionProfile) validate(payload map[string]json.RawMessage, now in
 	}
 	creds.bucket = manifestBucket
 	creds.key = manifestObjKey
-	teamPerm := "read"
-	if writable {
-		teamPerm = "write"
-	}
 	return &readSessionClaims{
-		subject:        sub,
-		org:            org,
-		catalog:        primary,
-		backend:        backend,
-		tenant:         tenant,
-		predicates:     map[string]map[string]string{"team_id": {teamKey: teamPerm}},
-		predicateField: "team_id",
-		predicateValue: teamValue,
-		manifestBucket: manifestBucket,
-		manifestRegion: manifestRegion,
-		manifestKey:    manifestObjKey,
-		writable:       writable,
-		creds:          creds,
-		grants:         grants,
+		subject:         sub,
+		org:             org,
+		catalog:         primary,
+		backend:         backend,
+		tenant:          tenant,
+		predicates:      map[string]map[string]string{"team_id": teamPerms},
+		predicateField:  "team_id",
+		predicateValues: teamValues,
+		manifestBucket:  manifestBucket,
+		manifestRegion:  manifestRegion,
+		manifestKey:     manifestObjKey,
+		writable:        writable,
+		creds:           creds,
+		grants:          grants,
 	}, nil
 }
 
@@ -676,34 +714,38 @@ func requireSingleReadMap(raw json.RawMessage, expectedKey string) bool {
 	return ok && !writable
 }
 
-func validateReadSessionPredicate(raw json.RawMessage, writable bool) (string, int64, bool) {
+func validateReadSessionPredicate(raw json.RawMessage, writable bool) (map[string]string, []int64, bool) {
 	prd, ok := parseJSONObject(raw)
 	if !ok || len(prd) != 1 {
-		return "", 0, false
+		return nil, nil, false
 	}
 	teams, ok := parseJSONObject(prd["team_id"])
-	if !ok || len(teams) != 1 {
-		return "", 0, false
+	if !ok || len(teams) == 0 || len(teams) > readSessionMaxTeams {
+		return nil, nil, false
 	}
 	expectedPerm := "read"
 	if writable {
 		expectedPerm = "write"
 	}
+	perms := make(map[string]string, len(teams))
+	values := make([]int64, 0, len(teams))
 	for k, v := range teams {
 		if !readSessionPositiveIntRe.MatchString(k) {
-			return "", 0, false
+			return nil, nil, false
 		}
 		n, err := strconv.ParseInt(k, 10, 64)
 		if err != nil || n <= 0 {
-			return "", 0, false
+			return nil, nil, false
 		}
 		perm, ok := decodeJSONString(v)
 		if !ok || perm != expectedPerm {
-			return "", 0, false
+			return nil, nil, false
 		}
-		return k, n, true
+		perms[k] = perm
+		values = append(values, n)
 	}
-	return "", 0, false
+	slices.Sort(values)
+	return perms, values, true
 }
 
 func parseReadSessionAWS(raw json.RawMessage) (readSessionCredentials, bool) {
@@ -779,7 +821,7 @@ func (p *readSessionProfile) validateGrants(raw json.RawMessage, catalog, backen
 		return "", "", "", nil, false
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(trimmed, &items) != nil || len(items) != len(targets) {
+	if json.Unmarshal(trimmed, &items) != nil || len(items) < len(targets) {
 		return "", "", "", nil, false
 	}
 	manifestSuffix := "/" + TenantShard(tenant) + "/t/" + tenant + "/manifest"
@@ -816,7 +858,7 @@ func (p *readSessionProfile) validateGrants(raw json.RawMessage, catalog, backen
 		if !validReadSessionBucket(bucket) || len(key) > readSessionMaxKeyLength ||
 			hasPrefix != strings.HasSuffix(key, "/") ||
 			!validReadSessionPathSegments(strings.TrimSuffix(key, "/")) ||
-			!targets[target] || seen[target] || grantCat != catalog || grantReg != region ||
+			!targets[target] || grantCat != catalog || grantReg != region ||
 			!matchesActions(grant["actions"], expectedActions) {
 			return "", "", "", nil, false
 		}
@@ -824,7 +866,7 @@ func (p *readSessionProfile) validateGrants(raw json.RawMessage, catalog, backen
 			return "", "", "", nil, false
 		}
 		if target == backend {
-			if hasPrefix || !strings.HasSuffix(key, manifestSuffix) {
+			if hasPrefix || !strings.HasSuffix(key, manifestSuffix) || seen[target] {
 				return "", "", "", nil, false
 			}
 			manifestBucket, manifestRegion, manifestObjKey = bucket, grantReg, key

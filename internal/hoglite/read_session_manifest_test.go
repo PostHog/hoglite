@@ -585,13 +585,26 @@ func TestReadSessionSiblingAllocationAndContainmentDenied(t *testing.T) {
 	// Authorized manifest credentials still enforce persisted namespace containment.
 	s3fx.setCaller("ASIAEXAMPLEALICE0001", "secret-alice-material-only-for-test", "session-token-alice-only-for-test", manifestPath)
 	aliceToken := f.token(t, nil)
-	for _, ns := range []string{"other", "uncontained", "dropped", "missing"} {
+	for _, ns := range []string{"other", "dropped", "missing"} {
 		s3fx.resetRecords()
 		path := strings.TrimSuffix(readSessionTestPath, "reports") + ns
 		w := scopedNamespaceCall(t, h, path, "Bearer "+aliceToken)
 		scopedNamespaceWantCode(t, w, http.StatusNotFound, "not_found")
 		if len(s3fx.snapshotRecords()) != 2 {
 			t.Fatalf("namespace %s: expected 2 ownership manifest reads, got %d", ns, len(s3fx.snapshotRecords()))
+		}
+	}
+	// Org-scoped (uncontained) namespaces in the caller's own catalog are readable with null containment.
+	{
+		s3fx.resetRecords()
+		path := strings.TrimSuffix(readSessionTestPath, "reports") + "uncontained"
+		w := scopedNamespaceCall(t, h, path, "Bearer "+aliceToken)
+		if w.Code != http.StatusOK {
+			t.Fatalf("uncontained namespace: status=%d body=%s", w.Code, w.Body.String())
+		}
+		var dto scopedNamespaceDTO
+		if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil || dto.Name != "uncontained" || dto.Containment != nil {
+			t.Fatalf("uncontained namespace unexpected dto=%+v err=%v", dto, err)
 		}
 	}
 	if spy.manifests.Load() != 0 {

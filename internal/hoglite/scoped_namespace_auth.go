@@ -12,7 +12,8 @@ import (
 const scopedNamespaceMaxTokenSize = 64 << 10
 
 type scopedNamespaceAuthority struct {
-	predicates map[string]map[string]string
+	predicates       map[string]map[string]string
+	allowUncontained bool
 }
 
 func scopedNamespaceConfig(cfg AuthConfig) (map[string]bool, error) {

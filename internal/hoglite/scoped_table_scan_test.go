@@ -902,7 +902,7 @@ func TestScopedTableAndScanBoundsAndColdSchema(t *testing.T) {
 			int64(5), int64(5), int64(5), int64(5), int64(5), int64(5),
 		}
 		planRes, _, err := tenant.SubmitTxCtx(context.Background(), TxRequest{
-			Stmts: []Statement{{SQL: "EXPLAIN QUERY PLAN " + scopedScanFilesSQL, Args: planArgs}},
+			Stmts: []Statement{{SQL: "EXPLAIN QUERY PLAN " + fmt.Sprintf(scopedScanFilesSQLFmt, "((n.contained_field IS NULL AND n.contained_value IS NULL) OR (n.contained_field = ? COLLATE BINARY AND typeof(n.contained_value) = 'integer' AND n.contained_value IN (?)))"), Args: planArgs}},
 		})
 		if err != nil || len(planRes) != 1 {
 			t.Fatalf("explain query plan failed: err=%v", err)
@@ -961,16 +961,22 @@ func TestScopedTableAndScanBoundsAndColdSchema(t *testing.T) {
 				}
 				var gotNames []string
 				for _, ns := range nsList.Namespaces {
-					if ns.Containment.Field != "team_id" || ns.Containment.Value != 42 {
-						t.Fatalf("unexpected containment %+v", ns)
+					if ns.Name == "reports" {
+						if ns.Containment == nil || ns.Containment.Field != "team_id" || ns.Containment.Value != 42 {
+							t.Fatalf("unexpected containment for reports: %+v", ns)
+						}
+					} else if ns.Name == "uncontained" {
+						if ns.Containment != nil {
+							t.Fatalf("unexpected containment for uncontained: %+v", ns)
+						}
 					}
 					gotNames = append(gotNames, ns.Name)
 				}
-				if len(gotNames) != 1 || gotNames[0] != "reports" {
-					t.Fatalf("unexpected namespaces: %v (want [reports], excluding seeded sibling 'other')", gotNames)
+				if len(gotNames) != 2 || gotNames[0] != "reports" || gotNames[1] != "uncontained" {
+					t.Fatalf("unexpected namespaces: %v (want [reports uncontained], excluding seeded sibling 'other')", gotNames)
 				}
-				// Keyset pagination with ?after=reports returns an empty next page.
-				w = scopedNamespaceCall(t, h, base+"/namespaces?after=reports", tok)
+				// Keyset pagination with ?after=uncontained returns an empty next page.
+				w = scopedNamespaceCall(t, h, base+"/namespaces?after=uncontained", tok)
 				if w.Code != http.StatusOK {
 					t.Fatalf("list namespaces after status=%d body=%s", w.Code, w.Body.String())
 				}
