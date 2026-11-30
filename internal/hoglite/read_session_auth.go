@@ -33,13 +33,14 @@ var (
 		"hoglake-session": true,
 		"hoglite-session": true,
 	}
-	readSessionPositiveIntRe  = regexp.MustCompile(`^[1-9][0-9]*$`)
-	readSessionRoutedTenantRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,125}_[1-9][0-9]*$`)
-	readSessionBucketRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
-	readSessionSegmentRe      = regexp.MustCompile(`^[A-Za-z0-9_.=-]+$`)
-	readSessionRegionRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-	readSessionReadActions    = []string{"s3:GetObject"}
-	readSessionWriteActions   = []string{
+	readSessionPositiveIntRe      = regexp.MustCompile(`^[1-9][0-9]*$`)
+	readSessionRoutedTenantRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,125}_[1-9][0-9]*$`)
+	readSessionBucketRe           = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+	readSessionSegmentRe          = regexp.MustCompile(`^[A-Za-z0-9_.=-]+$`)
+	readSessionRegionRe           = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	readSessionEncodedSeparatorRe = regexp.MustCompile(`%2[eEfF]`)
+	readSessionReadActions        = []string{"s3:GetObject"}
+	readSessionWriteActions       = []string{
 		"s3:AbortMultipartUpload",
 		"s3:GetObject",
 		"s3:ListMultipartUploadParts",
@@ -354,7 +355,17 @@ func (a *readSessionAuthority) allowsPrimaryCatalogLocation(catalog, location st
 
 // allowsPrimaryCatalogWriteLocation reports whether a writable session's primary-catalog grant allows the S3 URI.
 func (a *readSessionAuthority) allowsPrimaryCatalogWriteLocation(catalog, location string) bool {
-	return a != nil && a.writable && a.allowsPrimaryCatalogLocation(catalog, location)
+	if a == nil || !a.writable {
+		return false
+	}
+	// Apply the same path rules as the forwarding API before writing metadata.
+	// Keep the read path compatible with existing object keys.
+	if strings.ContainsRune(location, '\\') ||
+		strings.ContainsFunc(location, unicode.IsSpace) ||
+		readSessionEncodedSeparatorRe.MatchString(location) {
+		return false
+	}
+	return a.allowsPrimaryCatalogLocation(catalog, location)
 }
 
 func (a *JWTAuth) readSessionEnabled() bool {

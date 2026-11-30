@@ -31,6 +31,47 @@ const (
 
 var readSessionTestRemoteTargets = []string{"remote:events", "remote:imports"}
 
+func TestReadSessionWriteLocationPathValidation(t *testing.T) {
+	const prefix = "data/team_3/"
+	a := &readSessionAuthority{
+		writable: true,
+		creds:    readSessionCredentials{region: readSessionTestRegion},
+		grants: []readSessionGrant{{
+			bucket:   readSessionTestBucket,
+			key:      prefix,
+			isPrefix: true,
+			target:   readSessionTestCatalog,
+			catalog:  readSessionTestCatalog,
+			region:   readSessionTestRegion,
+		}},
+	}
+	for _, tc := range []struct {
+		key   string
+		valid bool
+	}{
+		{"table/file.parquet", true},
+		{"table/café+part.parquet", true},
+		{"table/report%20final.parquet", true},
+		{"table/file%2eparquet", false},
+		{"table/file%2Eparquet", false},
+		{"table%2ffile.parquet", false},
+		{"table%2Ffile.parquet", false},
+		{`table\file.parquet`, false},
+		{"table/report final.parquet", false},
+		{"table/report\u00a0final.parquet", false},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			location := "s3://" + readSessionTestBucket + "/" + prefix + tc.key
+			if got := a.allowsPrimaryCatalogWriteLocation(readSessionTestCatalog, location); got != tc.valid {
+				t.Errorf("write allowed = %v, want %v", got, tc.valid)
+			}
+			if !a.allowsPrimaryCatalogLocation(readSessionTestCatalog, location) {
+				t.Error("existing read behavior changed")
+			}
+		})
+	}
+}
+
 type readSessionAuthFixture struct {
 	auth   *JWTAuth
 	key    *ecdsa.PrivateKey
