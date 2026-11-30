@@ -28,9 +28,9 @@ type scopedNamespaceTarget struct {
 }
 
 type scopedNamespaceDTO struct {
-	ID          int64                      `json:"namespace_id"`
-	Name        string                     `json:"name"`
-	Containment scopedNamespaceContainment `json:"containment"`
+	ID          int64                       `json:"namespace_id"`
+	Name        string                      `json:"name"`
+	Containment *scopedNamespaceContainment `json:"containment"`
 }
 
 type scopedNamespaceContainment struct {
@@ -288,16 +288,28 @@ func (s *Server) readScopedNamespace(w http.ResponseWriter, r *http.Request, tar
 	row := result.Rows[0]
 	id, idOK := row[0].(int64)
 	name, nameOK := row[1].(string)
-	field, fieldOK := row[2].(string)
-	value, valueOK := row[3].(int64)
-	if !idOK || !nameOK || !fieldOK || !valueOK || id <= 0 ||
-		name != target.namespace || field == "" || value <= 0 || !a.permits(field, value) {
+	if !idOK || !nameOK || id <= 0 || name != target.namespace {
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
 	}
-	// Construct the public DTO only after the mark grants access.
+	var containment *scopedNamespaceContainment
+	if row[2] == nil && row[3] == nil {
+		if !a.allowUncontained {
+			scopedNamespaceRefusal(w, http.StatusNotFound)
+			return
+		}
+	} else {
+		field, fieldOK := row[2].(string)
+		value, valueOK := row[3].(int64)
+		if !fieldOK || !valueOK || field == "" || value <= 0 || !a.permits(field, value) {
+			scopedNamespaceRefusal(w, http.StatusNotFound)
+			return
+		}
+		containment = &scopedNamespaceContainment{Field: field, Value: value}
+	}
+	// Construct the public DTO only after containment authorizes access.
 	scopedNamespaceReply(w, http.StatusOK, scopedNamespaceDTO{
-		ID: id, Name: name, Containment: scopedNamespaceContainment{Field: field, Value: value},
+		ID: id, Name: name, Containment: containment,
 	})
 }
 

@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -81,14 +82,14 @@ type scopedTableEntryDTO struct {
 }
 
 type scopedTableDTO struct {
-	NamespaceID    int64                      `json:"namespace_id"`
-	Namespace      string                     `json:"namespace"`
-	Containment    scopedNamespaceContainment `json:"containment"`
-	TableID        int64                      `json:"table_id"`
-	TableUUID      string                     `json:"table_uuid"`
-	Name           string                     `json:"name"`
-	ReadSnapshotID int64                      `json:"read_snapshot_id"`
-	Columns        []scopedColumnDTO          `json:"columns"`
+	NamespaceID    int64                       `json:"namespace_id"`
+	Namespace      string                      `json:"namespace"`
+	Containment    *scopedNamespaceContainment `json:"containment"`
+	TableID        int64                       `json:"table_id"`
+	TableUUID      string                      `json:"table_uuid"`
+	Name           string                      `json:"name"`
+	ReadSnapshotID int64                       `json:"read_snapshot_id"`
+	Columns        []scopedColumnDTO           `json:"columns"`
 }
 
 type scopedColumnDTO struct {
@@ -490,19 +491,17 @@ const scopedCatalogLiveSQL = `SELECT 1 FROM meta AS m
 WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
 LIMIT 1`
 
-const scopedNamespacesListSQL = `SELECT n.id, n.name, n.contained_field, n.contained_value
+const scopedNamespacesListSQLFmt = `SELECT n.id, n.name, n.contained_field, n.contained_value
 FROM meta AS m
 JOIN namespaces AS n ON 1 = 1
 WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND n.dropped_snapshot IS NULL
-  AND n.contained_field = ? COLLATE BINARY
-  AND typeof(n.contained_value) = 'integer'
-  AND n.contained_value = ?
+  AND %s
   AND n.name > ? COLLATE BINARY
 ORDER BY n.name COLLATE BINARY
 LIMIT 1001`
 
-const scopedTablesListSQL = `SELECT t.id, t.table_uuid, v.name
+const scopedTablesListSQLFmt = `SELECT t.id, t.table_uuid, v.name
 FROM meta AS m
 JOIN namespaces AS n ON 1 = 1
 JOIN table_versions AS v ON v.namespace_id = n.id
@@ -511,9 +510,7 @@ WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND m.next_snapshot - 1 >= 0
   AND m.next_snapshot - 1 >= m.earliest_snapshot_id
   AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL
-  AND n.contained_field = ? COLLATE BINARY
-  AND typeof(n.contained_value) = 'integer'
-  AND n.contained_value = ?
+  AND %s
   AND v.begin_snapshot <= m.next_snapshot - 1
   AND (v.end_snapshot IS NULL OR v.end_snapshot > m.next_snapshot - 1)
   AND t.created_snapshot <= m.next_snapshot - 1
@@ -523,7 +520,7 @@ ORDER BY v.name COLLATE BINARY
 LIMIT 1001`
 
 func (s *Server) readScopedNamespaces(w http.ResponseWriter, r *http.Request, target scopedMetadataTarget, rsa *readSessionAuthority, t *Tenant, getManifest func(context.Context) (*Manifest, error)) {
-	predField, predValue, ok := rsa.containmentPredicate()
+	containmentClause, containmentArgs, ok := rsa.containmentSQL("n")
 	if !ok {
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
@@ -532,10 +529,14 @@ func (s *Server) readScopedNamespaces(w http.ResponseWriter, r *http.Request, ta
 		scopedNamespaceRefusal(w, status)
 		return
 	}
+	listArgs := make([]any, 0, 2+len(containmentArgs))
+	listArgs = append(listArgs, target.catalog)
+	listArgs = append(listArgs, containmentArgs...)
+	listArgs = append(listArgs, target.after)
 	results, _, err := t.SubmitTxCtx(r.Context(), TxRequest{
 		Stmts: []Statement{
 			{SQL: scopedCatalogLiveSQL, Args: []any{target.catalog}},
-			{SQL: scopedNamespacesListSQL, Args: []any{target.catalog, predField, predValue, target.after}},
+			{SQL: fmt.Sprintf(scopedNamespacesListSQLFmt, containmentClause), Args: listArgs},
 		},
 	})
 	if status := s.scopedNamespaceOwned(r.Context(), target.tenant, t, getManifest); status != 0 {
@@ -571,16 +572,15 @@ func (s *Server) readScopedNamespaces(w http.ResponseWriter, r *http.Request, ta
 		}
 		id, ok1 := row[0].(int64)
 		name, ok2 := row[1].(string)
-		field, ok3 := row[2].(string)
-		val, ok4 := row[3].(int64)
-		if !ok1 || !ok2 || !ok3 || !ok4 || name == "" || field != predField || val != predValue {
+		containment, ok3 := rsa.decodeNamespaceContainment(row[2], row[3])
+		if !ok1 || !ok2 || !ok3 || name == "" {
 			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
 			return
 		}
 		items = append(items, scopedNamespaceDTO{
 			ID:          id,
 			Name:        name,
-			Containment: scopedNamespaceContainment{Field: field, Value: val},
+			Containment: containment,
 		})
 	}
 	// Shrink page if encoded payload exceeds scopedListResponseLimit.
@@ -600,7 +600,7 @@ func (s *Server) readScopedNamespaces(w http.ResponseWriter, r *http.Request, ta
 }
 
 func (s *Server) readScopedTables(w http.ResponseWriter, r *http.Request, target scopedMetadataTarget, rsa *readSessionAuthority, t *Tenant, getManifest func(context.Context) (*Manifest, error)) {
-	predField, predValue, ok := rsa.containmentPredicate()
+	containmentClause, containmentArgs, ok := rsa.containmentSQL("n")
 	if !ok {
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
@@ -609,10 +609,14 @@ func (s *Server) readScopedTables(w http.ResponseWriter, r *http.Request, target
 		scopedNamespaceRefusal(w, status)
 		return
 	}
+	listArgs := make([]any, 0, 3+len(containmentArgs))
+	listArgs = append(listArgs, target.catalog, target.namespace)
+	listArgs = append(listArgs, containmentArgs...)
+	listArgs = append(listArgs, target.after)
 	results, _, err := t.SubmitTxCtx(r.Context(), TxRequest{
 		Stmts: []Statement{
 			{SQL: scopedNamespaceSQL, Args: []any{target.catalog, target.namespace}},
-			{SQL: scopedTablesListSQL, Args: []any{target.catalog, target.namespace, predField, predValue, target.after}},
+			{SQL: fmt.Sprintf(scopedTablesListSQLFmt, containmentClause), Args: listArgs},
 		},
 	})
 	if status := s.scopedNamespaceOwned(r.Context(), target.tenant, t, getManifest); status != 0 {
@@ -638,9 +642,8 @@ func (s *Server) readScopedTables(w http.ResponseWriter, r *http.Request, target
 	nsRow := results[0].Rows[0]
 	nsID, ok1 := nsRow[0].(int64)
 	nsName, ok2 := nsRow[1].(string)
-	nsField, ok3 := nsRow[2].(string)
-	nsVal, ok4 := nsRow[3].(int64)
-	if !ok1 || !ok2 || !ok3 || !ok4 || nsName != target.namespace || nsField != predField || nsVal != predValue {
+	_, ok3 := rsa.decodeNamespaceContainment(nsRow[2], nsRow[3])
+	if !ok1 || !ok2 || !ok3 || nsName != target.namespace {
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
 	}
@@ -687,7 +690,7 @@ func (s *Server) readScopedTables(w http.ResponseWriter, r *http.Request, target
 	scopedMetadataReply(w, http.StatusOK, resp, scopedListResponseLimit)
 }
 
-const scopedTableMetaSQL = `SELECT m.next_snapshot - 1, m.earliest_snapshot_id,
+const scopedTableMetaSQLFmt = `SELECT m.next_snapshot - 1, m.earliest_snapshot_id,
        n.id, n.name, n.contained_field, n.contained_value,
        t.id, t.table_uuid, v.name
 FROM meta AS m
@@ -698,9 +701,7 @@ WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND m.next_snapshot - 1 >= 0
   AND m.next_snapshot - 1 >= m.earliest_snapshot_id
   AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL
-  AND n.contained_field = ? COLLATE BINARY
-  AND typeof(n.contained_value) = 'integer'
-  AND n.contained_value = ?
+  AND %s
   AND v.name = ? COLLATE BINARY
   AND v.begin_snapshot <= m.next_snapshot - 1
   AND (v.end_snapshot IS NULL OR v.end_snapshot > m.next_snapshot - 1)
@@ -708,7 +709,7 @@ WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > m.next_snapshot - 1)
 LIMIT 2`
 
-const scopedTableColumnsSQL = `SELECT c.field_id, c.parent_field_id, c.ordinal, c.name, c.type,
+const scopedTableColumnsSQLFmt = `SELECT c.field_id, c.parent_field_id, c.ordinal, c.name, c.type,
        c.type_params_json, c.nullable, c.comment
 FROM meta AS m
 JOIN namespaces AS n ON 1 = 1
@@ -719,9 +720,7 @@ WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND m.next_snapshot - 1 >= 0
   AND m.next_snapshot - 1 >= m.earliest_snapshot_id
   AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL
-  AND n.contained_field = ? COLLATE BINARY
-  AND typeof(n.contained_value) = 'integer'
-  AND n.contained_value = ?
+  AND %s
   AND v.name = ? COLLATE BINARY
   AND v.begin_snapshot <= m.next_snapshot - 1
   AND (v.end_snapshot IS NULL OR v.end_snapshot > m.next_snapshot - 1)
@@ -732,7 +731,7 @@ WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
 ORDER BY c.parent_field_id IS NOT NULL, c.parent_field_id, c.ordinal, c.field_id`
 
 func (s *Server) readScopedTable(w http.ResponseWriter, r *http.Request, target scopedMetadataTarget, rsa *readSessionAuthority, t *Tenant, getManifest func(context.Context) (*Manifest, error)) {
-	predField, predValue, ok := rsa.containmentPredicate()
+	containmentClause, containmentArgs, ok := rsa.containmentSQL("n")
 	if !ok {
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
@@ -741,11 +740,14 @@ func (s *Server) readScopedTable(w http.ResponseWriter, r *http.Request, target 
 		scopedNamespaceRefusal(w, status)
 		return
 	}
-	args := []any{target.catalog, target.namespace, predField, predValue, target.table}
+	args := make([]any, 0, 3+len(containmentArgs))
+	args = append(args, target.catalog, target.namespace)
+	args = append(args, containmentArgs...)
+	args = append(args, target.table)
 	results, _, err := t.SubmitTxCtx(r.Context(), TxRequest{
 		Stmts: []Statement{
-			{SQL: scopedTableMetaSQL, Args: args},
-			{SQL: scopedTableColumnsSQL, Args: args},
+			{SQL: fmt.Sprintf(scopedTableMetaSQLFmt, containmentClause), Args: args},
+			{SQL: fmt.Sprintf(scopedTableColumnsSQLFmt, containmentClause), Args: args},
 		},
 	})
 	if status := s.scopedNamespaceOwned(r.Context(), target.tenant, t, getManifest); status != 0 {
@@ -777,12 +779,11 @@ func (s *Server) readScopedTable(w http.ResponseWriter, r *http.Request, target 
 	earliest, earliestOK := row[1].(int64)
 	nsID, nsIDOK := row[2].(int64)
 	nsName, nsNameOK := row[3].(string)
-	field, fieldOK := row[4].(string)
-	value, valueOK := row[5].(int64)
+	containment, containmentOK := rsa.decodeNamespaceContainment(row[4], row[5])
 	tableID, tableIDOK := row[6].(int64)
 	tableUUID, tableUUIDOK := row[7].(string)
 	tableName, tableNameOK := row[8].(string)
-	if !fieldOK || !valueOK || field == "" || value <= 0 || !rsa.authority.permits(field, value) {
+	if !containmentOK {
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
 	}
@@ -801,7 +802,7 @@ func (s *Server) readScopedTable(w http.ResponseWriter, r *http.Request, target 
 	scopedMetadataReply(w, http.StatusOK, scopedTableDTO{
 		NamespaceID:    nsID,
 		Namespace:      nsName,
-		Containment:    scopedNamespaceContainment{Field: field, Value: value},
+		Containment:    containment,
 		TableID:        tableID,
 		TableUUID:      tableUUID,
 		Name:           tableName,
@@ -939,7 +940,7 @@ func parseScopedTypeParams(raw any) (json.RawMessage, bool) {
 	return json.RawMessage(trimmed), true
 }
 
-const scopedScanMetaSQL = `SELECT m.next_snapshot - 1, m.earliest_snapshot_id,
+const scopedScanMetaSQLFmt = `SELECT m.next_snapshot - 1, m.earliest_snapshot_id,
        n.id, n.name, n.contained_field, n.contained_value,
        t.id, t.table_uuid
 FROM meta AS m
@@ -949,9 +950,7 @@ JOIN tables AS t ON t.id = v.table_id
 WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND m.earliest_snapshot_id <= ? AND ? <= m.next_snapshot - 1
   AND n.name = ? COLLATE BINARY
-  AND n.contained_field = ? COLLATE BINARY
-  AND typeof(n.contained_value) = 'integer'
-  AND n.contained_value = ?
+  AND %s
   AND n.created_snapshot <= ?
   AND (n.dropped_snapshot IS NULL OR n.dropped_snapshot > ?)
   AND v.name = ? COLLATE BINARY
@@ -962,7 +961,7 @@ WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > ?)
 LIMIT 2`
 
-const scopedScanFilesSQL = `WITH bounded AS MATERIALIZED (
+const scopedScanFilesSQLFmt = `WITH bounded AS MATERIALIZED (
   SELECT f.id, f.table_id, f.path, f.file_format, f.record_count, f.file_size_bytes,
          f.footer_size, f.row_id_start, f.stats_state, f.begin_snapshot, f.explicit_row_ids
   FROM meta AS m
@@ -973,9 +972,7 @@ const scopedScanFilesSQL = `WITH bounded AS MATERIALIZED (
   WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
     AND m.earliest_snapshot_id <= ? AND ? <= m.next_snapshot - 1
     AND n.name = ? COLLATE BINARY
-    AND n.contained_field = ? COLLATE BINARY
-    AND typeof(n.contained_value) = 'integer'
-    AND n.contained_value = ?
+    AND %s
     AND n.created_snapshot <= ?
     AND (n.dropped_snapshot IS NULL OR n.dropped_snapshot > ?)
     AND v.name = ? COLLATE BINARY
@@ -1006,7 +1003,7 @@ LEFT JOIN dvs AS d ON (SELECT COUNT(*) FROM bounded) <= 1000
   )`
 
 func (s *Server) readScopedScan(w http.ResponseWriter, r *http.Request, target scopedMetadataTarget, rsa *readSessionAuthority, t *Tenant, getManifest func(context.Context) (*Manifest, error)) {
-	predField, predValue, ok := rsa.containmentPredicate()
+	containmentClause, containmentArgs, ok := rsa.containmentSQL("n")
 	if !ok {
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
@@ -1016,19 +1013,21 @@ func (s *Server) readScopedScan(w http.ResponseWriter, r *http.Request, target s
 		return
 	}
 	snap := target.snapshot
-	metaArgs := []any{
-		target.catalog, snap, snap,
-		target.namespace, predField, predValue, snap, snap,
+	metaArgs := make([]any, 0, 12+len(containmentArgs))
+	metaArgs = append(metaArgs, target.catalog, snap, snap, target.namespace)
+	metaArgs = append(metaArgs, containmentArgs...)
+	metaArgs = append(metaArgs,
+		snap, snap,
 		target.table, target.tableUUID,
 		snap, snap, snap, snap,
-	}
+	)
 	fileArgs := make([]any, 0, len(metaArgs)+6)
 	fileArgs = append(fileArgs, metaArgs...)
 	fileArgs = append(fileArgs, snap, snap, snap, snap, snap, snap)
 	results, _, err := t.SubmitTxCtx(r.Context(), TxRequest{
 		Stmts: []Statement{
-			{SQL: scopedScanMetaSQL, Args: metaArgs},
-			{SQL: scopedScanFilesSQL, Args: fileArgs},
+			{SQL: fmt.Sprintf(scopedScanMetaSQLFmt, containmentClause), Args: metaArgs},
+			{SQL: fmt.Sprintf(scopedScanFilesSQLFmt, containmentClause), Args: fileArgs},
 		},
 	})
 	if status := s.scopedNamespaceOwned(r.Context(), target.tenant, t, getManifest); status != 0 {
@@ -1060,11 +1059,10 @@ func (s *Server) readScopedScan(w http.ResponseWriter, r *http.Request, target s
 	earliest, earliestOK := row[1].(int64)
 	nsID, nsIDOK := row[2].(int64)
 	nsName, nsNameOK := row[3].(string)
-	field, fieldOK := row[4].(string)
-	value, valueOK := row[5].(int64)
+	_, containmentOK := rsa.decodeNamespaceContainment(row[4], row[5])
 	tableID, tableIDOK := row[6].(int64)
 	tableUUID, tableUUIDOK := row[7].(string)
-	if !fieldOK || !valueOK || field == "" || value <= 0 || !rsa.authority.permits(field, value) {
+	if !containmentOK {
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
 	}

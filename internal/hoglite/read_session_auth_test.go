@@ -457,14 +457,29 @@ func TestReadSessionHoglakeConformanceVectors(t *testing.T) {
 				if rsa.writable != vec.Expect.Writable {
 					t.Fatalf("authority writable=%v want %v", rsa.writable, vec.Expect.Writable)
 				}
-				if !rsa.authority.permits("team_id", 42) || rsa.authority.permits("team_id", 43) {
+				isMultiTeam := strings.Contains(vec.Name, "multi-team")
+				if !rsa.authority.permits("team_id", 42) {
+					t.Fatal("bound predicate permissions missing team 42")
+				}
+				if isMultiTeam {
+					if !rsa.authority.permits("team_id", 43) || rsa.authority.permits("team_id", 44) {
+						t.Fatal("multi-team bound predicate permissions differ")
+					}
+				} else if rsa.authority.permits("team_id", 43) {
 					t.Fatal("bound predicate permissions differ")
 				}
 				if vec.Expect.Writable {
 					if !rsa.allowsPrimaryCatalogWriteLocation("example-catalog", "s3://example-customer/data/team_42/part.parquet") {
 						t.Fatal("writable session denied in-prefix primary catalog write")
 					}
-					if rsa.allowsPrimaryCatalogWriteLocation("example-catalog", "s3://example-customer/data/team_43/part.parquet") {
+					if isMultiTeam {
+						if !rsa.allowsPrimaryCatalogWriteLocation("example-catalog", "s3://example-customer/data/analytics/part.parquet") {
+							t.Fatal("multi-team writable session denied org-scoped data/ write")
+						}
+						if rsa.allowsPrimaryCatalogWriteLocation("example-catalog", "s3://example-customer/other/part.parquet") {
+							t.Fatal("multi-team writable session allowed out-of-prefix write")
+						}
+					} else if rsa.allowsPrimaryCatalogWriteLocation("example-catalog", "s3://example-customer/data/team_43/part.parquet") {
 						t.Fatal("writable session allowed sibling team primary catalog write")
 					}
 				} else if rsa.allowsPrimaryCatalogWriteLocation("example-catalog", "s3://example-customer/tables/data.parquet") {
@@ -546,8 +561,8 @@ func TestReadSessionClaimsAndGrantRejection(t *testing.T) {
 		"named remote schema": {func(c map[string]any) { c["remote_schemas"] = map[string][]string{"team_42": {"read"}} }, readSessionErrInvalidToken},
 		"wildcard team prd":   {func(c map[string]any) { c["prd"] = map[string]map[string]string{"team_id": {"*": "read"}} }, readSessionErrInvalidToken},
 		"write team prd":      {func(c map[string]any) { c["prd"] = map[string]map[string]string{"team_id": {"42": "write"}} }, readSessionErrInvalidToken},
-		"two teams prd": {func(c map[string]any) {
-			c["prd"] = map[string]map[string]string{"team_id": {"42": "read", "43": "read"}}
+		"mixed team scopes prd": {func(c map[string]any) {
+			c["prd"] = map[string]map[string]string{"team_id": {"42": "read", "43": "write"}}
 		}, readSessionErrInvalidToken},
 		"leading zero team prd": {func(c map[string]any) { c["prd"] = map[string]map[string]string{"team_id": {"042": "read"}} }, readSessionErrInvalidToken},
 		"nbf after iat":         {func(c map[string]any) { c["nbf"] = int64(2_000_000_001) }, readSessionErrInvalidToken},
@@ -608,25 +623,25 @@ func TestReadSessionClaimsAndGrantRejection(t *testing.T) {
 			}
 			c["grants"] = []map[string]any{g[0], g[1], extra, g[2], g[3]}
 		}, readSessionErrInvalidToken},
-		"duplicate catalog grant": {func(c map[string]any) {
+		"overlapping catalog grant": {func(c map[string]any) {
 			g := c["grants"].([]map[string]any)
 			extra := map[string]any{
-				"catalog": readSessionTestCatalog,
-				"target":  readSessionTestCatalog,
-				"bucket":  "example-customer",
-				"prefix":  "tables/team_id=99/",
-				"region":  readSessionTestRegion,
-				"actions": []string{"s3:GetObject"},
+				"catalog":    readSessionTestCatalog,
+				"target":     readSessionTestCatalog,
+				"bucket":     "example-customer",
+				"object_key": "tables/data.parquet",
+				"region":     readSessionTestRegion,
+				"actions":    []string{"s3:GetObject"},
 			}
 			c["grants"] = []map[string]any{g[0], extra, g[1], g[2], g[3]}
 		}, readSessionErrInvalidToken},
-		"duplicate remote grant": {func(c map[string]any) {
+		"unsorted remote grant": {func(c map[string]any) {
 			g := c["grants"].([]map[string]any)
 			extra := map[string]any{
 				"catalog": readSessionTestCatalog,
 				"target":  "remote:imports",
 				"bucket":  "example-remote",
-				"prefix":  "zimports/team_id=42/",
+				"prefix":  "aimports/team_id=42/",
 				"region":  readSessionTestRegion,
 				"actions": []string{"s3:GetObject"},
 			}

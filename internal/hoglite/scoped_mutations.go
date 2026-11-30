@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"mime"
@@ -153,7 +154,7 @@ func (s *Server) createScopedNamespace(w http.ResponseWriter, r *http.Request, t
 		scopedNamespaceRefusal(w, http.StatusForbidden)
 		return
 	}
-	predField, predValue, ok := rsa.containmentPredicate()
+	containmentClause, containmentArgs, ok := rsa.containmentSQL("")
 	if !ok {
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
@@ -181,6 +182,12 @@ func (s *Server) createScopedNamespace(w http.ResponseWriter, r *http.Request, t
 	}
 	maxNamespaces := s.auth.readSession.maxLiveNamespacesPerTeam()
 	nowTS := time.Now().UTC().Format(time.RFC3339Nano)
+	dupVisibleArgs := make([]any, 0, 1+len(containmentArgs))
+	dupVisibleArgs = append(dupVisibleArgs, req.Name)
+	dupVisibleArgs = append(dupVisibleArgs, containmentArgs...)
+	capArgs := make([]any, 0, 1+len(containmentArgs))
+	capArgs = append(capArgs, int64(maxNamespaces))
+	capArgs = append(capArgs, containmentArgs...)
 	results, _, err := t.SubmitTxCtx(r.Context(), TxRequest{
 		Client: scopedMutationClient,
 		TxID:   "ns-create-" + uuid.NewString(),
@@ -191,29 +198,26 @@ func (s *Server) createScopedNamespace(w http.ResponseWriter, r *http.Request, t
 				Args:            []any{target.catalog},
 				ExpectScalarInt: int64Ptr(1),
 			},
-			// 1: caller's own team does not already own a live namespace with this name (409 Conflict)
+			// 1: visible live namespace with this name does not already exist (409 Conflict)
 			{
-				SQL: `SELECT COUNT(*) FROM namespaces
+				SQL: fmt.Sprintf(`SELECT COUNT(*) FROM namespaces
 WHERE name = ? COLLATE BINARY AND dropped_snapshot IS NULL
-  AND contained_field = ? COLLATE BINARY AND typeof(contained_value) = 'integer' AND contained_value = ?`,
-				Args:            []any{req.Name, predField, predValue},
+  AND %s`, containmentClause),
+				Args:            dupVisibleArgs,
 				ExpectScalarInt: int64Ptr(0),
 			},
-			// 2: no other team or uncontained live namespace owns this name (403 Forbidden, matching protected schema refusal)
+			// 2: no other team's live namespace owns this name (403 Forbidden, matching protected schema refusal)
 			{
 				SQL:             `SELECT COUNT(*) FROM namespaces WHERE name = ? COLLATE BINARY AND dropped_snapshot IS NULL`,
 				Args:            []any{req.Name},
 				ExpectScalarInt: int64Ptr(0),
 			},
-			// 3: caller's team has not reached the per-team live namespace cap (403 Forbidden)
+			// 3: caller has not reached the live namespace cap (403 Forbidden)
 			{
-				SQL: `SELECT CASE WHEN COUNT(*) < ? THEN 1 ELSE 0 END FROM namespaces
+				SQL: fmt.Sprintf(`SELECT CASE WHEN COUNT(*) < ? THEN 1 ELSE 0 END FROM namespaces
 WHERE dropped_snapshot IS NULL
-  AND contained_field IS NOT NULL
-  AND contained_field = ? COLLATE BINARY
-  AND typeof(contained_value) = 'integer'
-  AND contained_value = ?`,
-				Args:            []any{int64(maxNamespaces), predField, predValue},
+  AND %s`, containmentClause),
+				Args:            capArgs,
 				ExpectScalarInt: int64Ptr(1),
 			},
 			// 4: allocate snapshot, schema_version, namespace_id
@@ -227,10 +231,10 @@ WHERE dropped_snapshot IS NULL
 				SQL:  `INSERT INTO snapshots(id, ts, author, message, schema_version) SELECT next_snapshot - 1, ?, NULL, 'create namespace', schema_version FROM meta WHERE id = 1`,
 				Args: []any{nowTS},
 			},
-			// 6: namespace row stamped with team containment
+			// 6: org-scoped local namespace row (NULL containment)
 			{
-				SQL:  `INSERT INTO namespaces(id, name, created_snapshot, contained_field, contained_value) SELECT next_namespace_id - 1, ?, next_snapshot - 1, ?, ? FROM meta WHERE id = 1`,
-				Args: []any{req.Name, predField, predValue},
+				SQL:  `INSERT INTO namespaces(id, name, created_snapshot, contained_field, contained_value) SELECT next_namespace_id - 1, ?, next_snapshot - 1, NULL, NULL FROM meta WHERE id = 1`,
+				Args: []any{req.Name},
 			},
 			// 7: change row
 			{
@@ -274,7 +278,7 @@ WHERE dropped_snapshot IS NULL
 	scopedNamespaceReply(w, http.StatusCreated, scopedNamespaceDTO{
 		ID:          nsID,
 		Name:        req.Name,
-		Containment: scopedNamespaceContainment{Field: predField, Value: predValue},
+		Containment: nil,
 	})
 }
 
@@ -283,8 +287,9 @@ func (s *Server) dropScopedNamespace(w http.ResponseWriter, r *http.Request, tar
 		scopedNamespaceRefusal(w, http.StatusForbidden)
 		return
 	}
-	predField, predValue, ok := rsa.containmentPredicate()
-	if !ok {
+	containmentClauseN, containmentArgsN, ok := rsa.containmentSQL("n")
+	containmentClause, containmentArgs, ok2 := rsa.containmentSQL("")
+	if !ok || !ok2 {
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
 	}
@@ -297,17 +302,23 @@ func (s *Server) dropScopedNamespace(w http.ResponseWriter, r *http.Request, tar
 		return
 	}
 	nowTS := time.Now().UTC().Format(time.RFC3339Nano)
+	liveArgs := make([]any, 0, 2+len(containmentArgsN))
+	liveArgs = append(liveArgs, target.catalog, target.namespace)
+	liveArgs = append(liveArgs, containmentArgsN...)
+	dropArgs := make([]any, 0, 1+len(containmentArgs))
+	dropArgs = append(dropArgs, target.namespace)
+	dropArgs = append(dropArgs, containmentArgs...)
 	results, _, err := t.SubmitTxCtx(r.Context(), TxRequest{
 		Client: scopedMutationClient,
 		TxID:   "ns-drop-" + uuid.NewString(),
 		Stmts: []Statement{
-			// 0: catalog live and namespace live + owned by caller team
+			// 0: catalog live and namespace live + accessible to caller
 			{
-				SQL: `SELECT COUNT(*) FROM meta AS m JOIN namespaces AS n ON 1 = 1
+				SQL: fmt.Sprintf(`SELECT COUNT(*) FROM meta AS m JOIN namespaces AS n ON 1 = 1
 WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL
-  AND n.contained_field = ? COLLATE BINARY AND typeof(n.contained_value) = 'integer' AND n.contained_value = ?`,
-				Args:            []any{target.catalog, target.namespace, predField, predValue},
+  AND %s`, containmentClauseN),
+				Args:            liveArgs,
 				ExpectScalarInt: int64Ptr(1),
 			},
 			// 1: if namespace_id fence is supplied, verify it matches the live namespace (409 on recreated object)
@@ -350,8 +361,8 @@ WHERE n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL AND v.dropped_sna
 			},
 			// 7: mark namespace dropped
 			{
-				SQL:            `UPDATE namespaces SET dropped_snapshot = (SELECT next_snapshot - 1 FROM meta WHERE id = 1) WHERE name = ? COLLATE BINARY AND dropped_snapshot IS NULL AND contained_field = ? COLLATE BINARY AND contained_value = ?`,
-				Args:           []any{target.namespace, predField, predValue},
+				SQL:            fmt.Sprintf(`UPDATE namespaces SET dropped_snapshot = (SELECT next_snapshot - 1 FROM meta WHERE id = 1) WHERE name = ? COLLATE BINARY AND dropped_snapshot IS NULL AND %s`, containmentClause),
+				Args:           dropArgs,
 				ExpectAffected: int64Ptr(1),
 			},
 			// 8: readback snapshot
@@ -394,7 +405,7 @@ func (s *Server) createScopedTable(w http.ResponseWriter, r *http.Request, targe
 		scopedNamespaceRefusal(w, http.StatusForbidden)
 		return
 	}
-	predField, predValue, ok := rsa.containmentPredicate()
+	containmentClauseN, containmentArgsN, ok := rsa.containmentSQL("n")
 	if !ok {
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
@@ -434,14 +445,17 @@ func (s *Server) createScopedTable(w http.ResponseWriter, r *http.Request, targe
 	if req.Comment != "" {
 		commentArg = req.Comment
 	}
+	createTableLiveArgs := make([]any, 0, 2+len(containmentArgsN))
+	createTableLiveArgs = append(createTableLiveArgs, target.catalog, target.namespace)
+	createTableLiveArgs = append(createTableLiveArgs, containmentArgsN...)
 	stmts := []Statement{
-		// 0: catalog live and namespace live + owned by caller team
+		// 0: catalog live and namespace live + accessible to caller
 		{
-			SQL: `SELECT COUNT(*) FROM meta AS m JOIN namespaces AS n ON 1 = 1
+			SQL: fmt.Sprintf(`SELECT COUNT(*) FROM meta AS m JOIN namespaces AS n ON 1 = 1
 WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL
-  AND n.contained_field = ? COLLATE BINARY AND typeof(n.contained_value) = 'integer' AND n.contained_value = ?`,
-			Args:            []any{target.catalog, target.namespace, predField, predValue},
+  AND %s`, containmentClauseN),
+			Args:            createTableLiveArgs,
 			ExpectScalarInt: int64Ptr(1),
 		},
 		// 1: table name does not already exist live in namespace
@@ -525,7 +539,7 @@ SELECT next_table_id - 1, ?, NULL, ?, ?, ?, ?, ?, ?, next_snapshot - 1 FROM meta
 	preview, err := json.Marshal(scopedTableDTO{
 		NamespaceID:    math.MaxInt64,
 		Namespace:      target.namespace,
-		Containment:    scopedNamespaceContainment{Field: predField, Value: predValue},
+		Containment:    &scopedNamespaceContainment{Field: rsa.predicateField, Value: math.MaxInt64},
 		TableID:        math.MaxInt64,
 		TableUUID:      tableUUID,
 		Name:           req.Name,
@@ -538,7 +552,7 @@ SELECT next_table_id - 1, ?, NULL, ?, ?, ?, ?, ?, ?, next_snapshot - 1 FROM meta
 	}
 	readbackIdx := len(stmts)
 	stmts = append(stmts, Statement{
-		SQL: `SELECT n.id, m.next_table_id - 1, m.next_snapshot - 1 FROM meta AS m JOIN namespaces AS n ON 1 = 1
+		SQL: `SELECT n.id, m.next_table_id - 1, m.next_snapshot - 1, n.contained_field, n.contained_value FROM meta AS m JOIN namespaces AS n ON 1 = 1
 WHERE m.id = 1 AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL`,
 		Args: []any{target.namespace},
 	})
@@ -564,7 +578,7 @@ WHERE m.id = 1 AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL`,
 		}
 		return
 	}
-	if len(results) <= readbackIdx || len(results[readbackIdx].Rows) != 1 || len(results[readbackIdx].Rows[0]) != 3 {
+	if len(results) <= readbackIdx || len(results[readbackIdx].Rows) != 1 || len(results[readbackIdx].Rows[0]) != 5 {
 		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
 		return
 	}
@@ -572,14 +586,15 @@ WHERE m.id = 1 AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL`,
 	nsID, ok1 := row[0].(int64)
 	tableID, ok2 := row[1].(int64)
 	snap, ok3 := row[2].(int64)
-	if !ok1 || !ok2 || !ok3 {
+	containment, ok4 := rsa.decodeNamespaceContainment(row[3], row[4])
+	if !ok1 || !ok2 || !ok3 || !ok4 {
 		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
 		return
 	}
 	scopedMetadataReply(w, http.StatusCreated, scopedTableDTO{
 		NamespaceID:    nsID,
 		Namespace:      target.namespace,
-		Containment:    scopedNamespaceContainment{Field: predField, Value: predValue},
+		Containment:    containment,
 		TableID:        tableID,
 		TableUUID:      tableUUID,
 		Name:           req.Name,
@@ -593,8 +608,9 @@ func (s *Server) dropScopedTable(w http.ResponseWriter, r *http.Request, target 
 		scopedNamespaceRefusal(w, http.StatusForbidden)
 		return
 	}
-	predField, predValue, ok := rsa.containmentPredicate()
-	if !ok {
+	containmentClauseN, containmentArgsN, ok := rsa.containmentSQL("n")
+	containmentClause, containmentArgs, ok2 := rsa.containmentSQL("")
+	if !ok || !ok2 {
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
 	}
@@ -607,20 +623,28 @@ func (s *Server) dropScopedTable(w http.ResponseWriter, r *http.Request, target 
 		return
 	}
 	nowTS := time.Now().UTC().Format(time.RFC3339Nano)
+	dropTableLiveArgs := make([]any, 0, 3+len(containmentArgsN))
+	dropTableLiveArgs = append(dropTableLiveArgs, target.catalog, target.namespace)
+	dropTableLiveArgs = append(dropTableLiveArgs, containmentArgsN...)
+	dropTableLiveArgs = append(dropTableLiveArgs, target.table)
+	dropTableUpdateArgs := make([]any, 0, 2+len(containmentArgs))
+	dropTableUpdateArgs = append(dropTableUpdateArgs, target.namespace)
+	dropTableUpdateArgs = append(dropTableUpdateArgs, containmentArgs...)
+	dropTableUpdateArgs = append(dropTableUpdateArgs, target.table)
 	results, _, err := t.SubmitTxCtx(r.Context(), TxRequest{
 		Client: scopedMutationClient,
 		TxID:   "tbl-drop-" + uuid.NewString(),
 		Stmts: []Statement{
-			// 0: verify live catalog, team-owned namespace, and live table
+			// 0: verify live catalog, accessible namespace, and live table
 			{
-				SQL: `SELECT COUNT(*) FROM meta AS m
+				SQL: fmt.Sprintf(`SELECT COUNT(*) FROM meta AS m
 JOIN namespaces AS n ON 1 = 1
 JOIN tables AS t ON t.namespace_id = n.id
 WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL
-  AND n.contained_field = ? COLLATE BINARY AND typeof(n.contained_value) = 'integer' AND n.contained_value = ?
-  AND t.name = ? COLLATE BINARY AND t.dropped_snapshot IS NULL`,
-				Args:            []any{target.catalog, target.namespace, predField, predValue, target.table},
+  AND %s
+  AND t.name = ? COLLATE BINARY AND t.dropped_snapshot IS NULL`, containmentClauseN),
+				Args:            dropTableLiveArgs,
 				ExpectScalarInt: int64Ptr(1),
 			},
 			// 1: if table_uuid fence is supplied, verify it matches the live table (409 on recreated object)
@@ -673,10 +697,10 @@ WHERE table_id = (SELECT t.id FROM namespaces AS n JOIN tables AS t ON t.namespa
 				Args: []any{target.namespace, target.table},
 			},
 			{
-				SQL: `UPDATE tables SET dropped_snapshot = (SELECT next_snapshot - 1 FROM meta WHERE id = 1)
-WHERE namespace_id = (SELECT id FROM namespaces WHERE name = ? COLLATE BINARY AND dropped_snapshot IS NULL AND contained_field = ? COLLATE BINARY AND contained_value = ?)
-  AND name = ? COLLATE BINARY AND dropped_snapshot IS NULL`,
-				Args:           []any{target.namespace, predField, predValue, target.table},
+				SQL: fmt.Sprintf(`UPDATE tables SET dropped_snapshot = (SELECT next_snapshot - 1 FROM meta WHERE id = 1)
+WHERE namespace_id = (SELECT id FROM namespaces WHERE name = ? COLLATE BINARY AND dropped_snapshot IS NULL AND %s)
+  AND name = ? COLLATE BINARY AND dropped_snapshot IS NULL`, containmentClause),
+				Args:           dropTableUpdateArgs,
 				ExpectAffected: int64Ptr(1),
 			},
 			// 9: readback snapshot
@@ -723,7 +747,7 @@ func (s *Server) commitScopedTable(w http.ResponseWriter, r *http.Request, targe
 		scopedNamespaceRefusal(w, http.StatusForbidden)
 		return
 	}
-	predField, predValue, ok := rsa.containmentPredicate()
+	containmentClauseN, containmentArgsN, ok := rsa.containmentSQL("n")
 	if !ok {
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
@@ -798,29 +822,33 @@ func (s *Server) commitScopedTable(w http.ResponseWriter, r *http.Request, targe
 	// - Append-only commits (no add_delete_files) fence only on DDL (columns, table_versions),
 	//   so concurrent INSERTs into a busy table succeed without spurious 409s.
 	// - Delete commits (add_delete_files non-empty) also fence on files and dvs for that table.
-	fenceSQL := `SELECT COUNT(*) FROM meta AS m
+	fenceSQL := fmt.Sprintf(`SELECT COUNT(*) FROM meta AS m
 JOIN namespaces AS n ON 1 = 1
 JOIN tables AS t ON t.namespace_id = n.id
 WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND ? >= m.earliest_snapshot_id AND ? >= t.created_snapshot AND ? <= m.next_snapshot - 1
   AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL
-  AND n.contained_field = ? COLLATE BINARY AND typeof(n.contained_value) = 'integer' AND n.contained_value = ?
+  AND %s
   AND t.name = ? COLLATE BINARY AND t.dropped_snapshot IS NULL
   AND t.table_uuid = ? COLLATE BINARY
   AND (? = m.next_snapshot - 1 OR (
         NOT EXISTS (SELECT 1 FROM columns AS c WHERE c.table_id = t.id AND c.begin_snapshot > ?)
     AND NOT EXISTS (SELECT 1 FROM columns AS c WHERE c.table_id = t.id AND c.end_snapshot IS NOT NULL AND c.end_snapshot > ?)
     AND NOT EXISTS (SELECT 1 FROM table_versions AS tv WHERE tv.table_id = t.id AND tv.begin_snapshot > ?)
-    AND NOT EXISTS (SELECT 1 FROM table_versions AS tv WHERE tv.table_id = t.id AND tv.end_snapshot IS NOT NULL AND tv.end_snapshot > ?)`
-	fenceArgs := []any{
+    AND NOT EXISTS (SELECT 1 FROM table_versions AS tv WHERE tv.table_id = t.id AND tv.end_snapshot IS NOT NULL AND tv.end_snapshot > ?)`, containmentClauseN)
+	fenceArgs := make([]any, 0, 12+len(containmentArgsN)+4)
+	fenceArgs = append(fenceArgs,
 		target.catalog,
 		req.BaseSnapshotID, req.BaseSnapshotID, req.BaseSnapshotID,
-		target.namespace, predField, predValue,
+		target.namespace,
+	)
+	fenceArgs = append(fenceArgs, containmentArgsN...)
+	fenceArgs = append(fenceArgs,
 		target.table, req.TableUUID,
 		req.BaseSnapshotID,
 		req.BaseSnapshotID, req.BaseSnapshotID,
 		req.BaseSnapshotID, req.BaseSnapshotID,
-	}
+	)
 	if len(req.AddDeleteFiles) > 0 {
 		fenceSQL += `
     AND NOT EXISTS (SELECT 1 FROM files AS f WHERE f.table_id = t.id AND f.begin_snapshot > ?)
@@ -835,17 +863,21 @@ WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
 	fenceSQL += `
   ))`
 
+	commitLiveArgs := make([]any, 0, 3+len(containmentArgsN))
+	commitLiveArgs = append(commitLiveArgs, target.catalog, target.namespace)
+	commitLiveArgs = append(commitLiveArgs, containmentArgsN...)
+	commitLiveArgs = append(commitLiveArgs, target.table)
 	stmts := []Statement{
-		// 0: verify live catalog, team-owned namespace, and live table exist (404 if absent)
+		// 0: verify live catalog, accessible namespace, and live table exist (404 if absent)
 		{
-			SQL: `SELECT COUNT(*) FROM meta AS m
+			SQL: fmt.Sprintf(`SELECT COUNT(*) FROM meta AS m
 JOIN namespaces AS n ON 1 = 1
 JOIN tables AS t ON t.namespace_id = n.id
 WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL
-  AND n.contained_field = ? COLLATE BINARY AND typeof(n.contained_value) = 'integer' AND n.contained_value = ?
-  AND t.name = ? COLLATE BINARY AND t.dropped_snapshot IS NULL`,
-			Args:            []any{target.catalog, target.namespace, predField, predValue, target.table},
+  AND %s
+  AND t.name = ? COLLATE BINARY AND t.dropped_snapshot IS NULL`, containmentClauseN),
+			Args:            commitLiveArgs,
 			ExpectScalarInt: int64Ptr(1),
 		},
 		// 1: table-level base_snapshot_id & retention fence (409 Conflict)

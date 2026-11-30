@@ -138,15 +138,16 @@ func TestScopedMutationsLifecycleAndSecurity(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &nsDTO); err != nil {
 		t.Fatal(err)
 	}
-	if nsDTO.Name != "scratch" || nsDTO.Containment.Field != "team_id" || nsDTO.Containment.Value != 42 {
-		t.Fatalf("unexpected created namespace: %+v", nsDTO)
+	if nsDTO.Name != "scratch" || nsDTO.Containment != nil {
+		t.Fatalf("unexpected created namespace (expected org-scoped nil containment): %+v", nsDTO)
 	}
 	// Duplicate create returns 409 Conflict.
 	scopedNamespaceWantCode(t, scopedMutationCall(t, h, http.MethodPost, base+"/namespaces", team42WriteTok, createNamespaceReq{Name: "scratch"}), http.StatusConflict, "conflict")
 
-	// 4. Cross-team isolation: team 43 cannot see, drop, or create tables in team 42's "scratch".
-	scopedNamespaceWantCode(t, scopedMutationCall(t, h, http.MethodDelete, base+"/namespaces/scratch", team43WriteTok, nil), http.StatusNotFound, "not_found")
-	scopedNamespaceWantCode(t, scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/scratch/tables", team43WriteTok, createTableReq{
+	// 4. Team-contained isolation: team 43 cannot drop or create tables in team 42's contained "reports",
+	// while org-scoped "scratch" is visible inside the same org catalog.
+	scopedNamespaceWantCode(t, scopedMutationCall(t, h, http.MethodDelete, base+"/namespaces/reports", team43WriteTok, nil), http.StatusNotFound, "not_found")
+	scopedNamespaceWantCode(t, scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables", team43WriteTok, createTableReq{
 		Name: "evil", Columns: []createTableColumnReq{{Name: "id", Type: "long"}},
 	}), http.StatusNotFound, "not_found")
 
@@ -621,36 +622,40 @@ func TestScopedNamespaceIsolationAndProtection(t *testing.T) {
 		Name: "evil", Columns: []createTableColumnReq{{Name: "id", Type: "long"}},
 	}), http.StatusNotFound, "not_found")
 
-	// 2. Cross-team namespace creation refuses with 403 Forbidden (matching protected
-	// schema refusal) rather than 409 Conflict, while same-team duplicate keeps 409 Conflict.
+	// 2. Org-scoped local namespaces are visible across logins in the same org catalog and
+	// collide with 409 Conflict; team-contained namespaces owned by another team return 403
+	// on create collision and 404 on read.
 	w = scopedMutationCall(t, h, http.MethodPost, base+"/namespaces", team42WriteTok, createNamespaceReq{Name: "shared_name"})
 	if w.Code != http.StatusCreated {
 		t.Fatalf("team 42 create shared_name status=%d body=%s", w.Code, w.Body.String())
 	}
 	scopedNamespaceWantCode(t, scopedMutationCall(t, h, http.MethodPost, base+"/namespaces", team42WriteTok, createNamespaceReq{Name: "shared_name"}), http.StatusConflict, "conflict")
-	scopedNamespaceWantCode(t, scopedMutationCall(t, h, http.MethodPost, base+"/namespaces", team43WriteTok, createNamespaceReq{Name: "shared_name"}), http.StatusForbidden, "forbidden")
-	// Uncontained namespace collision also returns 403 Forbidden rather than 409 Conflict.
-	scopedNamespaceWantCode(t, scopedMutationCall(t, h, http.MethodPost, base+"/namespaces", team43WriteTok, createNamespaceReq{Name: "uncontained"}), http.StatusForbidden, "forbidden")
-	// Team 42's namespace remains readable to team 42 and hidden (404) from team 43.
+	scopedNamespaceWantCode(t, scopedMutationCall(t, h, http.MethodPost, base+"/namespaces", team43WriteTok, createNamespaceReq{Name: "shared_name"}), http.StatusConflict, "conflict")
+	// Collision with a legacy team-contained namespace owned by another team returns 403 Forbidden.
+	scopedNamespaceWantCode(t, scopedMutationCall(t, h, http.MethodPost, base+"/namespaces", team43WriteTok, createNamespaceReq{Name: "reports"}), http.StatusForbidden, "forbidden")
+	// Org-scoped shared_name is readable by both callers; team-contained reports is hidden (404) from team 43.
 	if w := scopedNamespaceCall(t, h, base+"/namespaces/shared_name", team42WriteTok); w.Code != http.StatusOK {
 		t.Fatalf("team 42 read shared_name status=%d body=%s", w.Code, w.Body.String())
 	}
-	scopedNamespaceWantCode(t, scopedNamespaceCall(t, h, base+"/namespaces/shared_name", team43WriteTok), http.StatusNotFound, "not_found")
+	if w := scopedNamespaceCall(t, h, base+"/namespaces/shared_name", team43WriteTok); w.Code != http.StatusOK {
+		t.Fatalf("team 43 read org-scoped shared_name status=%d body=%s", w.Code, w.Body.String())
+	}
+	scopedNamespaceWantCode(t, scopedNamespaceCall(t, h, base+"/namespaces/reports", team43WriteTok), http.StatusNotFound, "not_found")
 
 	// 3. Per-team live namespace cap prevents one team from squatting unlimited names,
 	// without affecting other teams or counting dropped namespaces.
 	if got := srv.auth.readSession.maxLiveNamespacesPerTeam(); got != scopedMutationDefaultMaxNamespacesPerTeam {
 		t.Fatalf("unexpected default max namespaces per team: %d", got)
 	}
-	srv.auth.readSession.maxNamespacesPerTeam = 3
-	// Team 43 starts with 1 seeded live namespace ("other").
+	srv.auth.readSession.maxNamespacesPerTeam = 5
+	// Team 43 starts with 3 visible live namespaces ("other", "uncontained", "shared_name").
 	if w := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces", team43WriteTok, createNamespaceReq{Name: "ns_a"}); w.Code != http.StatusCreated {
-		t.Fatalf("team 43 create ns_a (2/3) status=%d body=%s", w.Code, w.Body.String())
+		t.Fatalf("team 43 create ns_a (4/5) status=%d body=%s", w.Code, w.Body.String())
 	}
 	if w := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces", team43WriteTok, createNamespaceReq{Name: "ns_b"}); w.Code != http.StatusCreated {
-		t.Fatalf("team 43 create ns_b (3/3) status=%d body=%s", w.Code, w.Body.String())
+		t.Fatalf("team 43 create ns_b (5/5) status=%d body=%s", w.Code, w.Body.String())
 	}
-	// 4th live namespace for team 43 is refused (403), while own duplicate still reports 409.
+	// 6th live namespace is refused (403), while own duplicate still reports 409.
 	scopedNamespaceWantCode(t, scopedMutationCall(t, h, http.MethodPost, base+"/namespaces", team43WriteTok, createNamespaceReq{Name: "ns_c"}), http.StatusForbidden, "forbidden")
 	scopedNamespaceWantCode(t, scopedMutationCall(t, h, http.MethodPost, base+"/namespaces", team43WriteTok, createNamespaceReq{Name: "ns_b"}), http.StatusConflict, "conflict")
 	// Dropping ns_b frees a slot so ns_c succeeds.
@@ -659,5 +664,104 @@ func TestScopedNamespaceIsolationAndProtection(t *testing.T) {
 	}
 	if w := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces", team43WriteTok, createNamespaceReq{Name: "ns_c"}); w.Code != http.StatusCreated {
 		t.Fatalf("team 43 create ns_c after drop status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestScopedMultiTeamLifecycle(t *testing.T) {
+	f, s3fx, _, _, tenant, srv := newScopedTableScanHarness(t)
+	upgradeScopedMutationCatalog(t, tenant, false)
+	h := srv.Handler()
+	multiWriteTok := scopedTableScanToken(t, f, s3fx, "42",
+		"ASIAEXAMPLEMULTI0001", "secret-multi", "session-multi", func(c map[string]any) {
+			c["cat"] = map[string]any{readSessionTestCatalog: []string{"read", "write"}}
+			c["prd"] = map[string]any{"team_id": map[string]string{"42": "write", "43": "write"}}
+			origGrants := c["grants"].([]map[string]any)
+			origGrants[0]["prefix"] = "data/"
+			origGrants[0]["actions"] = readSessionWriteActions
+			c["grants"] = []map[string]any{
+				origGrants[0],
+				origGrants[1],
+				{
+					"catalog": readSessionTestCatalog, "target": "remote:events",
+					"bucket": "example-remote", "prefix": "events/team_id=42/",
+					"region": readSessionTestRegion, "actions": []string{"s3:GetObject"},
+				},
+				{
+					"catalog": readSessionTestCatalog, "target": "remote:events",
+					"bucket": "example-remote", "prefix": "events/team_id=43/",
+					"region": readSessionTestRegion, "actions": []string{"s3:GetObject"},
+				},
+				{
+					"catalog": readSessionTestCatalog, "target": "remote:imports",
+					"bucket": "example-remote", "prefix": "imports/team_id=42/",
+					"region": readSessionTestRegion, "actions": []string{"s3:GetObject"},
+				},
+				{
+					"catalog": readSessionTestCatalog, "target": "remote:imports",
+					"bucket": "example-remote", "prefix": "imports/team_id=43/",
+					"region": readSessionTestRegion, "actions": []string{"s3:GetObject"},
+				},
+			}
+		})
+
+	base := "/v1/t/" + readSessionTestTenant + "/metadata/v1/catalogs/" + readSessionTestCatalog
+
+	// Multi-team session lists team 42 ("reports"), team 43 ("other"), and org-scoped ("uncontained").
+	w := scopedNamespaceCall(t, h, base+"/namespaces", multiWriteTok)
+	if w.Code != http.StatusOK {
+		t.Fatalf("multi-team list namespaces status=%d body=%s", w.Code, w.Body.String())
+	}
+	var nsList scopedNamespacesDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &nsList); err != nil {
+		t.Fatal(err)
+	}
+	gotNames := make([]string, 0, len(nsList.Namespaces))
+	for _, ns := range nsList.Namespaces {
+		gotNames = append(gotNames, ns.Name)
+	}
+	if len(gotNames) != 3 || gotNames[0] != "other" || gotNames[1] != "reports" || gotNames[2] != "uncontained" {
+		t.Fatalf("unexpected multi-team namespaces: %v", gotNames)
+	}
+
+	// Create org-scoped local schema, create table, commit data file under data/<schema>/, scan, and drop.
+	w = scopedMutationCall(t, h, http.MethodPost, base+"/namespaces", multiWriteTok, createNamespaceReq{Name: "analytics"})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create analytics status=%d body=%s", w.Code, w.Body.String())
+	}
+	var createdNS scopedNamespaceDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &createdNS); err != nil || createdNS.Containment != nil {
+		t.Fatalf("expected nil containment for org-scoped namespace: %+v err=%v", createdNS, err)
+	}
+	w = scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/analytics/tables", multiWriteTok, createTableReq{
+		Name: "events_agg", Columns: []createTableColumnReq{{Name: "id", Type: "long"}},
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create events_agg status=%d body=%s", w.Code, w.Body.String())
+	}
+	var tblDTO scopedTableDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &tblDTO); err != nil || tblDTO.Containment != nil {
+		t.Fatalf("expected nil containment for org-scoped table: %+v err=%v", tblDTO, err)
+	}
+	w = scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/analytics/tables/events_agg/commit", multiWriteTok, commitTableReq{
+		TableUUID:      tblDTO.TableUUID,
+		BaseSnapshotID: tblDTO.ReadSnapshotID,
+		AddFiles:       []commitAddFileReq{{Path: "s3://example-customer/data/analytics/events_agg/part-1.parquet", RecordCount: 7, FileSizeBytes: 256}},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("commit events_agg status=%d body=%s", w.Code, w.Body.String())
+	}
+	var commitResp commitTableResp
+	if err := json.Unmarshal(w.Body.Bytes(), &commitResp); err != nil {
+		t.Fatal(err)
+	}
+	w = scopedNamespaceCall(t, h, fmt.Sprintf("%s/namespaces/analytics/tables/events_agg/scan?snapshot=%d&table_uuid=%s", base, commitResp.SnapshotID, tblDTO.TableUUID), multiWriteTok)
+	if w.Code != http.StatusOK {
+		t.Fatalf("scan events_agg status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := scopedMutationCall(t, h, http.MethodDelete, base+"/namespaces/analytics/tables/events_agg", multiWriteTok, nil); w.Code != http.StatusOK {
+		t.Fatalf("drop events_agg status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := scopedMutationCall(t, h, http.MethodDelete, base+"/namespaces/analytics", multiWriteTok, nil); w.Code != http.StatusOK {
+		t.Fatalf("drop analytics status=%d body=%s", w.Code, w.Body.String())
 	}
 }
