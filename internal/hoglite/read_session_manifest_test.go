@@ -641,21 +641,62 @@ func TestReadSessionColdTenantUnavailableNoPeerDiscoveryOrAcquire(t *testing.T) 
 	coldPath := "/v1/t/" + coldTenant + "/metadata/v1/catalogs/" + readSessionTestCatalog + "/namespaces/reports"
 	s3fx.resetRecords()
 	w := scopedNamespaceCall(t, srv.Handler(), coldPath, "Bearer "+coldToken)
-	scopedNamespaceWantCode(t, w, http.StatusServiceUnavailable, "unavailable")
-
+	if w.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("cold tenant with peer owner: status=%d body=%s, want 421", w.Code, w.Body.String())
+	}
+	var hint apiError
+	if err := json.Unmarshal(w.Body.Bytes(), &hint); err != nil {
+		t.Fatalf("decode 421 hint: %v (%s)", err, w.Body.String())
+	}
+	if hint.Error != "not owner" || hint.Owner != "peer-1" || hint.Class != "" {
+		t.Fatalf("421 hint = %+v, want {Error:not owner Owner:peer-1}", hint)
+	}
 	if mgr.LocalTenant(coldTenant) != nil {
 		t.Fatal("cold tenant was acquired on read-session request")
 	}
 	if peerHits.Load() != 0 {
 		t.Fatalf("peer was contacted %d times for cold tenant", peerHits.Load())
 	}
-	if len(s3fx.snapshotRecords()) != 0 {
-		t.Fatalf("cold tenant hit S3 %d times", len(s3fx.snapshotRecords()))
+	if len(s3fx.snapshotRecords()) != 1 {
+		t.Fatalf("cold tenant expected 1 caller-session manifest read, got %d", len(s3fx.snapshotRecords()))
 	}
 	if spy.manifests.Load() != 0 || spy.objects.Load() != 0 || spy.mutations.Load() != 0 {
 		t.Fatalf("cold tenant touched daemon store: manifests=%d objects=%d mutations=%d",
 			spy.manifests.Load(), spy.objects.Load(), spy.mutations.Load())
 	}
+
+	// Whale class hint returns 421 with class="whale".
+	whaleManifest, _ := json.Marshal(&Manifest{
+		Epoch: 1, Gen: 1, Instance: "inst-whale", Owner: "whale-0", OwnerAddr: "whale-0", Class: "whale",
+	})
+	s3fx.putObject(readSessionTestBucket, manifestKey(readSessionTestPrefix, coldTenant), whaleManifest)
+	ww := scopedNamespaceCall(t, srv.Handler(), coldPath, "Bearer "+coldToken)
+	if ww.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("whale tenant: status=%d body=%s, want 421", ww.Code, ww.Body.String())
+	}
+	var whaleHint apiError
+	if err := json.Unmarshal(ww.Body.Bytes(), &whaleHint); err != nil {
+		t.Fatalf("decode whale 421 hint: %v", err)
+	}
+	if whaleHint.Owner != "whale-0" || whaleHint.Class != "whale" {
+		t.Fatalf("whale 421 hint = %+v, want owner=whale-0 class=whale", whaleHint)
+	}
+
+	// Self-owned manifest with unloaded local tenant must return 503, never 421 back to self.
+	// Use mgr.ID() (fencing id with boot nonce) for Owner and mgr.RouteID() (routable pod name)
+	// for OwnerAddr, matching production manifests.
+	selfManifest, _ := json.Marshal(&Manifest{
+		Epoch: 1, Gen: 1, Instance: "inst-self", Owner: mgr.ID(), OwnerAddr: mgr.RouteID(),
+	})
+	s3fx.putObject(readSessionTestBucket, manifestKey(readSessionTestPrefix, coldTenant), selfManifest)
+	sw := scopedNamespaceCall(t, srv.Handler(), coldPath, "Bearer "+coldToken)
+	scopedNamespaceWantCode(t, sw, http.StatusServiceUnavailable, "unavailable")
+
+	// Parked tenant (empty Owner, retained former OwnerAddr and reclassified Class) must return 503, never 421.
+	parkedManifest, _ := json.Marshal(&Manifest{Epoch: 1, Gen: 1, Owner: "", OwnerAddr: "peer-1", Class: "whale"})
+	s3fx.putObject(readSessionTestBucket, manifestKey(readSessionTestPrefix, coldTenant), parkedManifest)
+	pw := scopedNamespaceCall(t, srv.Handler(), coldPath, "Bearer "+coldToken)
+	scopedNamespaceWantCode(t, pw, http.StatusServiceUnavailable, "unavailable")
 }
 
 func TestReadSessionPostReadOwnershipLossAndMidRequestExpiry(t *testing.T) {
