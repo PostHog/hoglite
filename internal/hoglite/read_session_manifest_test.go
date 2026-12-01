@@ -683,15 +683,17 @@ func TestReadSessionColdTenantUnavailableNoPeerDiscoveryOrAcquire(t *testing.T) 
 	}
 
 	// Self-owned manifest with unloaded local tenant must return 503, never 421 back to self.
+	// Use mgr.ID() (fencing id with boot nonce) for Owner and mgr.RouteID() (routable pod name)
+	// for OwnerAddr, matching production manifests.
 	selfManifest, _ := json.Marshal(&Manifest{
-		Epoch: 1, Gen: 1, Instance: "inst-self", Owner: mgr.ID(), OwnerAddr: mgr.ID(),
+		Epoch: 1, Gen: 1, Instance: "inst-self", Owner: mgr.ID(), OwnerAddr: mgr.RouteID(),
 	})
 	s3fx.putObject(readSessionTestBucket, manifestKey(readSessionTestPrefix, coldTenant), selfManifest)
 	sw := scopedNamespaceCall(t, srv.Handler(), coldPath, "Bearer "+coldToken)
 	scopedNamespaceWantCode(t, sw, http.StatusServiceUnavailable, "unavailable")
 
-	// Parked tenant with empty owner returns 503.
-	parkedManifest, _ := json.Marshal(&Manifest{Epoch: 1, Gen: 1})
+	// Parked tenant (empty Owner, retained former OwnerAddr) must return 503, never 421.
+	parkedManifest, _ := json.Marshal(&Manifest{Epoch: 1, Gen: 1, Owner: "", OwnerAddr: "peer-1"})
 	s3fx.putObject(readSessionTestBucket, manifestKey(readSessionTestPrefix, coldTenant), parkedManifest)
 	pw := scopedNamespaceCall(t, srv.Handler(), coldPath, "Bearer "+coldToken)
 	scopedNamespaceWantCode(t, pw, http.StatusServiceUnavailable, "unavailable")

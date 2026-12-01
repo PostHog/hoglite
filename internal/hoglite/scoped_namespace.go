@@ -117,9 +117,12 @@ func (s *Server) scopedNotOwnerReply(ctx context.Context, w http.ResponseWriter,
 		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
 		return
 	}
-	owner := ownerAddr(mf)
-	if owner == s.mgr.ID() {
-		owner = ""
+	var owner string
+	if mf.Owner != "" && mf.Owner != s.mgr.ID() {
+		owner = ownerAddr(mf)
+		if owner == s.mgr.RouteID() {
+			owner = ""
+		}
 	}
 	wrongClass := mf.Class != "" && mf.Class != s.mgr.class
 	if owner == "" && !wrongClass {
