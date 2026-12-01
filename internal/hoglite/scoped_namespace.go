@@ -113,12 +113,12 @@ func scopedNamespaceReply(w http.ResponseWriter, status int, body any) {
 
 func (s *Server) scopedNotOwnerReply(ctx context.Context, w http.ResponseWriter, tenant string, creds readSessionCredentials) {
 	mf, err := s.readSessionManifest(ctx, tenant, creds)
-	if err != nil || mf == nil {
+	if err != nil || mf == nil || mf.Owner == "" {
 		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
 		return
 	}
 	var owner string
-	if mf.Owner != "" && mf.Owner != s.mgr.ID() {
+	if mf.Owner != s.mgr.ID() {
 		owner = ownerAddr(mf)
 		if owner == s.mgr.RouteID() {
 			owner = ""

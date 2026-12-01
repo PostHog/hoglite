@@ -692,8 +692,8 @@ func TestReadSessionColdTenantUnavailableNoPeerDiscoveryOrAcquire(t *testing.T) 
 	sw := scopedNamespaceCall(t, srv.Handler(), coldPath, "Bearer "+coldToken)
 	scopedNamespaceWantCode(t, sw, http.StatusServiceUnavailable, "unavailable")
 
-	// Parked tenant (empty Owner, retained former OwnerAddr) must return 503, never 421.
-	parkedManifest, _ := json.Marshal(&Manifest{Epoch: 1, Gen: 1, Owner: "", OwnerAddr: "peer-1"})
+	// Parked tenant (empty Owner, retained former OwnerAddr and reclassified Class) must return 503, never 421.
+	parkedManifest, _ := json.Marshal(&Manifest{Epoch: 1, Gen: 1, Owner: "", OwnerAddr: "peer-1", Class: "whale"})
 	s3fx.putObject(readSessionTestBucket, manifestKey(readSessionTestPrefix, coldTenant), parkedManifest)
 	pw := scopedNamespaceCall(t, srv.Handler(), coldPath, "Bearer "+coldToken)
 	scopedNamespaceWantCode(t, pw, http.StatusServiceUnavailable, "unavailable")
