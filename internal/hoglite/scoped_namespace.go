@@ -111,6 +111,28 @@ func scopedNamespaceReply(w http.ResponseWriter, status int, body any) {
 	scopedMetadataReply(w, status, body, scopedNamespaceResponseLimit)
 }
 
+func (s *Server) scopedNotOwnerReply(ctx context.Context, w http.ResponseWriter, tenant string, creds readSessionCredentials) {
+	mf, err := s.readSessionManifest(ctx, tenant, creds)
+	if err != nil || mf == nil {
+		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+		return
+	}
+	owner := ownerAddr(mf)
+	if owner == s.mgr.ID() {
+		owner = ""
+	}
+	wrongClass := mf.Class != "" && mf.Class != s.mgr.class
+	if owner == "" && !wrongClass {
+		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+		return
+	}
+	scopedNamespaceReply(w, http.StatusMisdirectedRequest, apiError{
+		Error: "not owner",
+		Owner: owner,
+		Class: mf.Class,
+	})
+}
+
 func scopedNamespaceRefusal(w http.ResponseWriter, status int) {
 	code := "unavailable"
 	switch status {
@@ -170,8 +192,10 @@ func (s *Server) serveScopedNamespace(w http.ResponseWriter, r *http.Request) {
 		}
 		t := s.mgr.LocalTenant(target.tenant)
 		if t == nil {
-			// Serve only an already loaded tenant on this owner. Never discover a peer or acquire.
-			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+			// Serve only an already loaded tenant on this owner. Never contact a peer,
+			// touch the daemon store, or acquire. Read the manifest with the caller's
+			// scoped AWS session so a misdirected request can return a 421 owner hint.
+			s.scopedNotOwnerReply(ctx, w, target.tenant, rsa.creds)
 			return
 		}
 		getManifest := func(readCtx context.Context) (*Manifest, error) {

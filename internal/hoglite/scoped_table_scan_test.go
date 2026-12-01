@@ -745,8 +745,9 @@ func TestScopedTableAndScanExpiryOwnershipLossAndColdTenant(t *testing.T) {
 		beforeAcquires := mgr.metrics.Acquires.Load()
 		scopedNamespaceWantCode(t, scopedNamespaceCall(t, h, coldTablePath, coldTok), http.StatusServiceUnavailable, "unavailable")
 		scopedNamespaceWantCode(t, scopedNamespaceCall(t, h, coldScanPath, coldTok), http.StatusServiceUnavailable, "unavailable")
-		if mgr.metrics.Acquires.Load() != beforeAcquires || mgr.LocalTenant(coldTenant) != nil || len(s3fx.snapshotRecords()) != 0 {
-			t.Fatal("cold tenant triggered acquisition or S3 manifest call")
+		if mgr.metrics.Acquires.Load() != beforeAcquires || mgr.LocalTenant(coldTenant) != nil ||
+			spy.manifests.Load() != 0 || spy.objects.Load() != 0 || spy.mutations.Load() != 0 {
+			t.Fatal("cold tenant triggered acquisition or touched daemon store")
 		}
 	})
 }
