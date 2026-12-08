@@ -513,8 +513,8 @@ WHERE m.id = 1 AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL`,
 			nullableInt = 1
 		}
 		var typeParamsArg any
-		if len(col.TypeParams) > 0 {
-			typeParamsArg = string(col.TypeParams)
+		if trimmed := bytes.TrimSpace(col.TypeParams); len(trimmed) > 0 && string(trimmed) != "null" {
+			typeParamsArg = string(trimmed)
 		}
 		var colCommentArg any
 		if col.Comment != "" {
