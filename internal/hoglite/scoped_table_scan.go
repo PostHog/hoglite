@@ -39,19 +39,27 @@ const (
 	scopedMetadataKindCreateTable
 	scopedMetadataKindDropTable
 	scopedMetadataKindCommitTable
+	scopedMetadataKindAlterTable
+	scopedMetadataKindTruncateTable
+	scopedMetadataKindViews
+	scopedMetadataKindCreateView
+	scopedMetadataKindView
+	scopedMetadataKindDropView
+	scopedMetadataKindRenameView
 )
 
 type scopedMetadataTarget struct {
-	kind        scopedMetadataKind
-	tenant      string
-	catalog     string
-	namespace   string
-	namespaceID int64
-	table       string
-	after       string
-	snapshot    int64
-	tableUUID   string
-	path        string
+	kind          scopedMetadataKind
+	tenant        string
+	catalog       string
+	namespace     string
+	namespaceID   int64
+	table         string
+	after         string
+	snapshot      int64
+	tableUUID     string
+	includeTotals bool
+	path          string
 }
 
 func (t scopedMetadataTarget) namespaceTarget() scopedNamespaceTarget {
@@ -90,6 +98,10 @@ type scopedTableDTO struct {
 	Name           string                      `json:"name"`
 	ReadSnapshotID int64                       `json:"read_snapshot_id"`
 	Columns        []scopedColumnDTO           `json:"columns"`
+	RecordCount    *int64                      `json:"record_count,omitempty"`
+	FileCount      *int64                      `json:"file_count,omitempty"`
+	FileSizeBytes  *int64                      `json:"file_size_bytes,omitempty"`
+	DeleteCount    *int64                      `json:"delete_count,omitempty"`
 }
 
 type scopedColumnDTO struct {
@@ -236,88 +248,185 @@ func parseScopedMetadataTarget(r *http.Request) (scopedMetadataTarget, bool) {
 			return target, false
 		}
 	case 11:
+		switch parts[10] {
+		case "tables":
+			if r.Method == http.MethodPost {
+				if r.URL.RawQuery != "" || r.URL.ForceQuery || raw != path {
+					return target, false
+				}
+				return scopedMetadataTarget{
+					kind:      scopedMetadataKindCreateTable,
+					tenant:    tenant,
+					catalog:   catalog,
+					namespace: namespace,
+					path:      path,
+				}, true
+			}
+			if r.Method != http.MethodGet {
+				return target, false
+			}
+			after, ok := parseScopedListQuery(raw, path, r.URL.RawQuery, r.URL.ForceQuery)
+			if !ok {
+				return target, false
+			}
+			return scopedMetadataTarget{
+				kind:      scopedMetadataKindTables,
+				tenant:    tenant,
+				catalog:   catalog,
+				namespace: namespace,
+				after:     after,
+				path:      path,
+			}, true
+		case "views":
+			if r.Method == http.MethodPost {
+				if r.URL.RawQuery != "" || r.URL.ForceQuery || raw != path {
+					return target, false
+				}
+				return scopedMetadataTarget{
+					kind:      scopedMetadataKindCreateView,
+					tenant:    tenant,
+					catalog:   catalog,
+					namespace: namespace,
+					path:      path,
+				}, true
+			}
+			if r.Method != http.MethodGet {
+				return target, false
+			}
+			after, ok := parseScopedListQuery(raw, path, r.URL.RawQuery, r.URL.ForceQuery)
+			if !ok {
+				return target, false
+			}
+			return scopedMetadataTarget{
+				kind:      scopedMetadataKindViews,
+				tenant:    tenant,
+				catalog:   catalog,
+				namespace: namespace,
+				after:     after,
+				path:      path,
+			}, true
+		default:
+			return target, false
+		}
+	case 12:
+		switch parts[10] {
+		case "tables":
+			table, ok := decodeScopedSegment(parts[11])
+			if !ok {
+				return target, false
+			}
+			switch r.Method {
+			case http.MethodGet:
+				includeTotals, ok := parseScopedTableQuery(raw, path, r.URL.RawQuery, r.URL.ForceQuery)
+				if !ok {
+					return target, false
+				}
+				return scopedMetadataTarget{
+					kind:          scopedMetadataKindTable,
+					tenant:        tenant,
+					catalog:       catalog,
+					namespace:     namespace,
+					table:         table,
+					includeTotals: includeTotals,
+					path:          path,
+				}, true
+			case http.MethodDelete:
+				tableUUID, ok := parseScopedDropTableQuery(raw, path, r.URL.RawQuery, r.URL.ForceQuery)
+				if !ok {
+					return target, false
+				}
+				return scopedMetadataTarget{
+					kind:      scopedMetadataKindDropTable,
+					tenant:    tenant,
+					catalog:   catalog,
+					namespace: namespace,
+					table:     table,
+					tableUUID: tableUUID,
+					path:      path,
+				}, true
+			default:
+				return target, false
+			}
+		case "views":
+			viewName, ok := decodeScopedSegment(parts[11])
+			if !ok {
+				return target, false
+			}
+			switch r.Method {
+			case http.MethodGet:
+				if r.URL.RawQuery != "" || r.URL.ForceQuery || raw != path {
+					return target, false
+				}
+				return scopedMetadataTarget{
+					kind:      scopedMetadataKindView,
+					tenant:    tenant,
+					catalog:   catalog,
+					namespace: namespace,
+					table:     viewName,
+					path:      path,
+				}, true
+			case http.MethodDelete:
+				viewUUID, ok := parseScopedDropUUIDQuery(raw, path, r.URL.RawQuery, r.URL.ForceQuery, "view_uuid")
+				if !ok {
+					return target, false
+				}
+				return scopedMetadataTarget{
+					kind:      scopedMetadataKindDropView,
+					tenant:    tenant,
+					catalog:   catalog,
+					namespace: namespace,
+					table:     viewName,
+					tableUUID: viewUUID,
+					path:      path,
+				}, true
+			default:
+				return target, false
+			}
+		default:
+			return target, false
+		}
+	case 13:
+		if parts[10] == "views" {
+			viewName, ok := decodeScopedSegment(parts[11])
+			if !ok || parts[12] != "rename" || r.Method != http.MethodPost {
+				return target, false
+			}
+			if r.URL.RawQuery != "" || r.URL.ForceQuery || raw != path {
+				return target, false
+			}
+			return scopedMetadataTarget{
+				kind:      scopedMetadataKindRenameView,
+				tenant:    tenant,
+				catalog:   catalog,
+				namespace: namespace,
+				table:     viewName,
+				path:      path,
+			}, true
+		}
 		if parts[10] != "tables" {
+			return target, false
+		}
+		table, ok := decodeScopedSegment(parts[11])
+		if !ok {
 			return target, false
 		}
 		if r.Method == http.MethodPost {
 			if r.URL.RawQuery != "" || r.URL.ForceQuery || raw != path {
 				return target, false
 			}
-			return scopedMetadataTarget{
-				kind:      scopedMetadataKindCreateTable,
-				tenant:    tenant,
-				catalog:   catalog,
-				namespace: namespace,
-				path:      path,
-			}, true
-		}
-		if r.Method != http.MethodGet {
-			return target, false
-		}
-		after, ok := parseScopedListQuery(raw, path, r.URL.RawQuery, r.URL.ForceQuery)
-		if !ok {
-			return target, false
-		}
-		return scopedMetadataTarget{
-			kind:      scopedMetadataKindTables,
-			tenant:    tenant,
-			catalog:   catalog,
-			namespace: namespace,
-			after:     after,
-			path:      path,
-		}, true
-	case 12:
-		if parts[10] != "tables" {
-			return target, false
-		}
-		table, ok := decodeScopedSegment(parts[11])
-		if !ok {
-			return target, false
-		}
-		switch r.Method {
-		case http.MethodGet:
-			if r.URL.RawQuery != "" || r.URL.ForceQuery || raw != path {
+			var kind scopedMetadataKind
+			switch parts[12] {
+			case "commit":
+				kind = scopedMetadataKindCommitTable
+			case "alter":
+				kind = scopedMetadataKindAlterTable
+			case "truncate":
+				kind = scopedMetadataKindTruncateTable
+			default:
 				return target, false
 			}
 			return scopedMetadataTarget{
-				kind:      scopedMetadataKindTable,
-				tenant:    tenant,
-				catalog:   catalog,
-				namespace: namespace,
-				table:     table,
-				path:      path,
-			}, true
-		case http.MethodDelete:
-			tableUUID, ok := parseScopedDropTableQuery(raw, path, r.URL.RawQuery, r.URL.ForceQuery)
-			if !ok {
-				return target, false
-			}
-			return scopedMetadataTarget{
-				kind:      scopedMetadataKindDropTable,
-				tenant:    tenant,
-				catalog:   catalog,
-				namespace: namespace,
-				table:     table,
-				tableUUID: tableUUID,
-				path:      path,
-			}, true
-		default:
-			return target, false
-		}
-	case 13:
-		if parts[10] != "tables" {
-			return target, false
-		}
-		table, ok := decodeScopedSegment(parts[11])
-		if !ok {
-			return target, false
-		}
-		if parts[12] == "commit" && r.Method == http.MethodPost {
-			if r.URL.RawQuery != "" || r.URL.ForceQuery || raw != path {
-				return target, false
-			}
-			return scopedMetadataTarget{
-				kind:      scopedMetadataKindCommitTable,
+				kind:      kind,
 				tenant:    tenant,
 				catalog:   catalog,
 				namespace: namespace,
@@ -347,6 +456,22 @@ func parseScopedMetadataTarget(r *http.Request) (scopedMetadataTarget, bool) {
 	}
 }
 
+func parseScopedTableQuery(raw, path, rawQuery string, forceQuery bool) (bool, bool) {
+	if rawQuery == "" {
+		if forceQuery || raw != path {
+			return false, false
+		}
+		return false, true
+	}
+	if raw != path+"?"+rawQuery {
+		return false, false
+	}
+	if rawQuery == "totals=true" {
+		return true, true
+	}
+	return false, false
+}
+
 func parseScopedDropNamespaceQuery(raw, path, rawQuery string, forceQuery bool) (int64, bool) {
 	if rawQuery == "" {
 		if forceQuery || raw != path {
@@ -369,6 +494,10 @@ func parseScopedDropNamespaceQuery(raw, path, rawQuery string, forceQuery bool) 
 }
 
 func parseScopedDropTableQuery(raw, path, rawQuery string, forceQuery bool) (string, bool) {
+	return parseScopedDropUUIDQuery(raw, path, rawQuery, forceQuery, "table_uuid")
+}
+
+func parseScopedDropUUIDQuery(raw, path, rawQuery string, forceQuery bool, param string) (string, bool) {
 	if rawQuery == "" {
 		if forceQuery || raw != path {
 			return "", false
@@ -379,7 +508,7 @@ func parseScopedDropTableQuery(raw, path, rawQuery string, forceQuery bool) (str
 		return "", false
 	}
 	k, v, found := strings.Cut(rawQuery, "=")
-	if !found || k != "table_uuid" || !isCanonicalLowerUUID(v) {
+	if !found || k != param || !isCanonicalLowerUUID(v) {
 		return "", false
 	}
 	return v, true
@@ -692,11 +821,19 @@ func (s *Server) readScopedTables(w http.ResponseWriter, r *http.Request, target
 
 const scopedTableMetaSQLFmt = `SELECT m.next_snapshot - 1, m.earliest_snapshot_id,
        n.id, n.name, n.contained_field, n.contained_value,
-       t.id, t.table_uuid, v.name
+       t.id, t.table_uuid, v.name,
+       tot.record_count, tot.file_count, tot.file_size_bytes,
+       COALESCE((
+         SELECT SUM(d.delete_count) FROM dvs AS d
+         WHERE d.table_id = t.id
+           AND d.begin_snapshot <= m.next_snapshot - 1
+           AND (d.end_snapshot IS NULL OR d.end_snapshot > m.next_snapshot - 1)
+       ), 0)
 FROM meta AS m
 JOIN namespaces AS n ON 1 = 1
 JOIN table_versions AS v ON v.namespace_id = n.id
 JOIN tables AS t ON t.id = v.table_id
+LEFT JOIN table_totals AS tot ON tot.table_id = t.id
 WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND m.next_snapshot - 1 >= 0
   AND m.next_snapshot - 1 >= m.earliest_snapshot_id
@@ -770,7 +907,7 @@ func (s *Server) readScopedTable(w http.ResponseWriter, r *http.Request, target 
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
 	}
-	if len(results[0].Rows) != 1 || len(results[0].Rows[0]) != 9 {
+	if len(results[0].Rows) != 1 || len(results[0].Rows[0]) != 13 {
 		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
 		return
 	}
@@ -794,6 +931,21 @@ func (s *Server) readScopedTable(w http.ResponseWriter, r *http.Request, target 
 		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
 		return
 	}
+	var recordCount, fileCount, fileSizeBytes, deleteCount *int64
+	if target.includeTotals && row[9] != nil && row[10] != nil && row[11] != nil {
+		rc, ok1 := row[9].(int64)
+		fc, ok2 := row[10].(int64)
+		fs, ok3 := row[11].(int64)
+		dc, ok4 := row[12].(int64)
+		if !ok1 || !ok2 || !ok3 || !ok4 || rc < 0 || fc < 0 || fs < 0 || dc < 0 {
+			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+			return
+		}
+		recordCount = &rc
+		fileCount = &fc
+		fileSizeBytes = &fs
+		deleteCount = &dc
+	}
 	columns, ok := assembleScopedColumns(results[1].Rows)
 	if !ok {
 		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
@@ -808,6 +960,10 @@ func (s *Server) readScopedTable(w http.ResponseWriter, r *http.Request, target 
 		Name:           tableName,
 		ReadSnapshotID: head,
 		Columns:        columns,
+		RecordCount:    recordCount,
+		FileCount:      fileCount,
+		FileSizeBytes:  fileSizeBytes,
+		DeleteCount:    deleteCount,
 	}, scopedTableResponseLimit)
 }
 
