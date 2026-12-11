@@ -821,19 +821,11 @@ func (s *Server) readScopedTables(w http.ResponseWriter, r *http.Request, target
 
 const scopedTableMetaSQLFmt = `SELECT m.next_snapshot - 1, m.earliest_snapshot_id,
        n.id, n.name, n.contained_field, n.contained_value,
-       t.id, t.table_uuid, v.name,
-       tot.record_count, tot.file_count, tot.file_size_bytes,
-       COALESCE((
-         SELECT SUM(d.delete_count) FROM dvs AS d
-         WHERE d.table_id = t.id
-           AND d.begin_snapshot <= m.next_snapshot - 1
-           AND (d.end_snapshot IS NULL OR d.end_snapshot > m.next_snapshot - 1)
-       ), 0)
+       t.id, t.table_uuid, v.name
 FROM meta AS m
 JOIN namespaces AS n ON 1 = 1
 JOIN table_versions AS v ON v.namespace_id = n.id
 JOIN tables AS t ON t.id = v.table_id
-LEFT JOIN table_totals AS tot ON tot.table_id = t.id
 WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND m.next_snapshot - 1 >= 0
   AND m.next_snapshot - 1 >= m.earliest_snapshot_id
@@ -845,6 +837,41 @@ WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND t.created_snapshot <= m.next_snapshot - 1
   AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > m.next_snapshot - 1)
 LIMIT 2`
+
+const scopedTableTotalsFilesSQLFmt = `SELECT f.path, f.record_count, f.file_size_bytes, d.path, d.delete_count
+FROM (
+  SELECT f.id, f.table_id, f.path, f.record_count, f.file_size_bytes, m.next_snapshot - 1 AS head_snap
+  FROM meta AS m
+  JOIN namespaces AS n ON 1 = 1
+  JOIN table_versions AS v ON v.namespace_id = n.id
+  JOIN tables AS t ON t.id = v.table_id
+  JOIN files AS f ON f.table_id = t.id
+  WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
+    AND m.next_snapshot - 1 >= 0
+    AND m.next_snapshot - 1 >= m.earliest_snapshot_id
+    AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL
+    AND %s
+    AND v.name = ? COLLATE BINARY
+    AND v.begin_snapshot <= m.next_snapshot - 1
+    AND (v.end_snapshot IS NULL OR v.end_snapshot > m.next_snapshot - 1)
+    AND t.created_snapshot <= m.next_snapshot - 1
+    AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > m.next_snapshot - 1)
+    AND f.begin_snapshot <= m.next_snapshot - 1
+    AND (f.end_snapshot IS NULL OR f.end_snapshot > m.next_snapshot - 1)
+  ORDER BY f.id
+  LIMIT ?
+) AS f
+LEFT JOIN dvs AS d ON d.data_file_id = f.id
+  AND d.table_id = f.table_id
+  AND d.begin_snapshot <= f.head_snap
+  AND (d.end_snapshot IS NULL OR d.end_snapshot > f.head_snap)
+  AND d.epoch = (
+    SELECT MAX(d2.epoch) FROM dvs AS d2
+    WHERE d2.data_file_id = f.id
+      AND d2.table_id = f.table_id
+      AND d2.begin_snapshot <= f.head_snap
+      AND (d2.end_snapshot IS NULL OR d2.end_snapshot > f.head_snap)
+  )`
 
 const scopedTableColumnsSQLFmt = `SELECT c.field_id, c.parent_field_id, c.ordinal, c.name, c.type,
        c.type_params_json, c.nullable, c.comment
@@ -881,12 +908,17 @@ func (s *Server) readScopedTable(w http.ResponseWriter, r *http.Request, target 
 	args = append(args, target.catalog, target.namespace)
 	args = append(args, containmentArgs...)
 	args = append(args, target.table)
-	results, _, err := t.SubmitTxCtx(r.Context(), TxRequest{
-		Stmts: []Statement{
-			{SQL: fmt.Sprintf(scopedTableMetaSQLFmt, containmentClause), Args: args},
-			{SQL: fmt.Sprintf(scopedTableColumnsSQLFmt, containmentClause), Args: args},
-		},
-	})
+	stmts := []Statement{
+		{SQL: fmt.Sprintf(scopedTableMetaSQLFmt, containmentClause), Args: args},
+		{SQL: fmt.Sprintf(scopedTableColumnsSQLFmt, containmentClause), Args: args},
+	}
+	if target.includeTotals {
+		totalsArgs := make([]any, 0, len(args)+1)
+		totalsArgs = append(totalsArgs, args...)
+		totalsArgs = append(totalsArgs, int64(scopedScanMaxFiles+1))
+		stmts = append(stmts, Statement{SQL: fmt.Sprintf(scopedTableTotalsFilesSQLFmt, containmentClause), Args: totalsArgs})
+	}
+	results, _, err := t.SubmitTxCtx(r.Context(), TxRequest{Stmts: stmts})
 	if status := s.scopedNamespaceOwned(r.Context(), target.tenant, t, getManifest); status != 0 {
 		scopedNamespaceRefusal(w, status)
 		return
@@ -899,7 +931,7 @@ func (s *Server) readScopedTable(w http.ResponseWriter, r *http.Request, target 
 		}
 		return
 	}
-	if len(results) != 2 {
+	if len(results) != len(stmts) {
 		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
 		return
 	}
@@ -907,7 +939,7 @@ func (s *Server) readScopedTable(w http.ResponseWriter, r *http.Request, target 
 		scopedNamespaceRefusal(w, http.StatusNotFound)
 		return
 	}
-	if len(results[0].Rows) != 1 || len(results[0].Rows[0]) != 13 {
+	if len(results[0].Rows) != 1 || len(results[0].Rows[0]) != 9 {
 		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
 		return
 	}
@@ -932,19 +964,48 @@ func (s *Server) readScopedTable(w http.ResponseWriter, r *http.Request, target 
 		return
 	}
 	var recordCount, fileCount, fileSizeBytes, deleteCount *int64
-	if target.includeTotals && row[9] != nil && row[10] != nil && row[11] != nil {
-		rc, ok1 := row[9].(int64)
-		fc, ok2 := row[10].(int64)
-		fs, ok3 := row[11].(int64)
-		dc, ok4 := row[12].(int64)
-		if !ok1 || !ok2 || !ok3 || !ok4 || rc < 0 || fc < 0 || fs < 0 || dc < 0 {
-			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
-			return
+	if target.includeTotals {
+		fileRows := results[2].Rows
+		if len(fileRows) <= scopedScanMaxFiles {
+			var rc, fs, dc int64
+			fc := int64(len(fileRows))
+			for _, fr := range fileRows {
+				if len(fr) != 5 {
+					scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+					return
+				}
+				dataPath, ok1 := fr[0].(string)
+				fileRC, ok2 := fr[1].(int64)
+				fileSZ, ok3 := fr[2].(int64)
+				if !ok1 || !ok2 || !ok3 || fileRC < 0 || fileSZ < 0 {
+					scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+					return
+				}
+				if !rsa.allowsPrimaryCatalogLocation(target.catalog, dataPath) {
+					scopedNamespaceRefusal(w, http.StatusForbidden)
+					return
+				}
+				rc += fileRC
+				fs += fileSZ
+				if fr[3] != nil {
+					dvPath, dok1 := fr[3].(string)
+					dvCount, dok2 := fr[4].(int64)
+					if !dok1 || !dok2 || dvCount < 0 {
+						scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+						return
+					}
+					if !rsa.allowsPrimaryCatalogLocation(target.catalog, dvPath) {
+						scopedNamespaceRefusal(w, http.StatusForbidden)
+						return
+					}
+					dc += dvCount
+				}
+			}
+			recordCount = &rc
+			fileCount = &fc
+			fileSizeBytes = &fs
+			deleteCount = &dc
 		}
-		recordCount = &rc
-		fileCount = &fc
-		fileSizeBytes = &fs
-		deleteCount = &dc
 	}
 	columns, ok := assembleScopedColumns(results[1].Rows)
 	if !ok {

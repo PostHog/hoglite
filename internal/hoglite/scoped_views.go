@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -34,10 +35,12 @@ type scopedViewItemDTO struct {
 }
 
 type createViewReq struct {
-	Name    string `json:"name"`
-	Dialect string `json:"dialect"`
-	SQL     string `json:"sql"`
-	Replace bool   `json:"replace,omitempty"`
+	Name             string `json:"name"`
+	Dialect          string `json:"dialect"`
+	SQL              string `json:"sql"`
+	Replace          bool   `json:"replace,omitempty"`
+	ExpectedViewUUID string `json:"expected_view_uuid,omitempty"`
+	ExpectedDialect  string `json:"expected_dialect,omitempty"`
 }
 
 type dropViewResp struct {
@@ -62,9 +65,10 @@ func (s *Server) readScopedViews(w http.ResponseWriter, r *http.Request, target 
 	nsArgs := make([]any, 0, 2+len(containmentArgs))
 	nsArgs = append(nsArgs, target.catalog, target.namespace)
 	nsArgs = append(nsArgs, containmentArgs...)
+	const scopedViewListBatch = 64
 	listArgs := make([]any, 0, len(nsArgs)+2)
 	listArgs = append(listArgs, nsArgs...)
-	listArgs = append(listArgs, target.after, int64(scopedListMaxItems+1))
+	listArgs = append(listArgs, target.after, int64(scopedViewListBatch+1))
 	results, _, err := t.SubmitTxCtx(r.Context(), TxRequest{
 		Stmts: []Statement{
 			{
@@ -122,11 +126,24 @@ LIMIT ?`, containmentClause),
 		return
 	}
 	rows := results[1].Rows
-	hasMore := len(rows) > scopedListMaxItems
+	hasMore := len(rows) > scopedViewListBatch
 	if hasMore {
-		rows = rows[:scopedListMaxItems]
+		rows = rows[:scopedViewListBatch]
 	}
+	// Build the page in a single pass within scopedListResponseLimit (256 KiB).
+	baseEnvelope, err := json.Marshal(scopedViewsDTO{
+		NamespaceID: nsID,
+		Namespace:   nsName,
+		Views:       []scopedViewItemDTO{},
+		NextAfter:   strings.Repeat("x", 256),
+	})
+	if err != nil {
+		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+		return
+	}
+	runningBytes := len(baseEnvelope)
 	views := make([]scopedViewItemDTO, 0, len(rows))
+	truncated := false
 	for _, row := range rows {
 		if len(row) != 6 {
 			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
@@ -142,36 +159,37 @@ LIMIT ?`, containmentClause),
 			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
 			return
 		}
-		views = append(views, scopedViewItemDTO{
+		item := scopedViewItemDTO{
 			ViewID:    vID,
 			ViewUUID:  vUUID,
 			Namespace: vNS,
 			Name:      vName,
 			Dialect:   vDialect,
 			SQL:       vSQL,
-		})
+		}
+		itemBytes, err := json.Marshal(item)
+		if err != nil {
+			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+			return
+		}
+		if runningBytes+len(itemBytes)+1 > scopedListResponseLimit {
+			if len(views) == 0 {
+				scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+				return
+			}
+			truncated = true
+			break
+		}
+		views = append(views, item)
+		runningBytes += len(itemBytes) + 1
 	}
-	// Trim page so serialized response stays within scopedListResponseLimit.
 	resp := scopedViewsDTO{
 		NamespaceID: nsID,
 		Namespace:   nsName,
 		Views:       views,
 	}
-	if hasMore && len(views) > 0 {
+	if (hasMore || truncated) && len(views) > 0 {
 		resp.NextAfter = views[len(views)-1].Name
-	}
-	for len(resp.Views) > 0 {
-		raw, err := json.Marshal(resp)
-		if err == nil && len(raw) <= scopedListResponseLimit {
-			break
-		}
-		resp.Views = resp.Views[:len(resp.Views)-1]
-		if len(resp.Views) > 0 {
-			resp.NextAfter = resp.Views[len(resp.Views)-1].Name
-		} else {
-			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
-			return
-		}
 	}
 	scopedMetadataReply(w, http.StatusOK, resp, scopedListResponseLimit)
 }
@@ -266,11 +284,32 @@ func (s *Server) createScopedView(w http.ResponseWriter, r *http.Request, target
 		scopedNamespaceRefusal(w, http.StatusBadRequest)
 		return
 	}
+	if req.ExpectedViewUUID != "" && (!req.Replace || !isCanonicalLowerUUID(req.ExpectedViewUUID)) {
+		scopedNamespaceRefusal(w, http.StatusBadRequest)
+		return
+	}
+	if req.ExpectedDialect != "" && (!req.Replace || strings.TrimSpace(req.ExpectedDialect) == "" || len(req.ExpectedDialect) > scopedViewMaxDialectBytes) {
+		scopedNamespaceRefusal(w, http.StatusBadRequest)
+		return
+	}
+	// Ensure the JSON-escaped response fits both GET and list response limits before committing.
+	viewUUID := uuid.NewString()
+	encodedProbe, err := json.Marshal(scopedViewItemDTO{
+		ViewID:    math.MaxInt64,
+		ViewUUID:  viewUUID,
+		Namespace: target.namespace,
+		Name:      req.Name,
+		Dialect:   req.Dialect,
+		SQL:       req.SQL,
+	})
+	if err != nil || len(encodedProbe) > scopedTableResponseLimit-512 {
+		scopedNamespaceRefusal(w, http.StatusBadRequest)
+		return
+	}
 	if status := s.scopedNamespaceOwned(r.Context(), target.tenant, t, getManifest); status != 0 {
 		scopedNamespaceRefusal(w, status)
 		return
 	}
-	viewUUID := uuid.NewString()
 	nowTS := time.Now().UTC().Format(time.RFC3339Nano)
 	liveArgs := make([]any, 0, 2+len(containmentArgsN))
 	liveArgs = append(liveArgs, target.catalog, target.namespace)
@@ -300,7 +339,24 @@ WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
 			Args:            []any{target.namespace, req.Name},
 			ExpectScalarInt: int64Ptr(0),
 		})
-		lastConflictIdx = 2
+		lastConflictIdx = len(stmts) - 1
+	} else {
+		if req.ExpectedViewUUID != "" {
+			stmts = append(stmts, Statement{
+				SQL:             `SELECT COUNT(*) FROM views WHERE namespace = ? COLLATE BINARY AND name = ? COLLATE BINARY AND dropped_snapshot IS NULL AND view_uuid = ? COLLATE BINARY`,
+				Args:            []any{target.namespace, req.Name, req.ExpectedViewUUID},
+				ExpectScalarInt: int64Ptr(1),
+			})
+			lastConflictIdx = len(stmts) - 1
+		}
+		if req.ExpectedDialect != "" {
+			stmts = append(stmts, Statement{
+				SQL:             `SELECT COUNT(*) FROM views WHERE namespace = ? COLLATE BINARY AND name = ? COLLATE BINARY AND dropped_snapshot IS NULL AND lower(dialect) != lower(?)`,
+				Args:            []any{target.namespace, req.Name, req.ExpectedDialect},
+				ExpectScalarInt: int64Ptr(0),
+			})
+			lastConflictIdx = len(stmts) - 1
+		}
 	}
 	stmts = append(stmts,
 		Statement{
