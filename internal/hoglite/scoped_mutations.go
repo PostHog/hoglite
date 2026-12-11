@@ -54,9 +54,12 @@ type createTableColumnReq struct {
 }
 
 type createTableReq struct {
-	Name    string                 `json:"name"`
-	Columns []createTableColumnReq `json:"columns"`
-	Comment string                 `json:"comment,omitempty"`
+	Name              string                 `json:"name"`
+	Columns           []createTableColumnReq `json:"columns"`
+	Comment           string                 `json:"comment,omitempty"`
+	Replace           bool                   `json:"replace,omitempty"`
+	ExpectedTableUUID string                 `json:"expected_table_uuid,omitempty"`
+	AddFiles          []commitAddFileReq     `json:"add_files,omitempty"`
 }
 
 type dropTableResp struct {
@@ -416,7 +419,9 @@ func (s *Server) createScopedTable(w http.ResponseWriter, r *http.Request, targe
 	}
 	var req createTableReq
 	if !decodeScopedJSONBody(w, r, &req) || !scopedIdentifierRe.MatchString(req.Name) ||
-		len(req.Columns) == 0 || len(req.Columns) > scopedMutationMaxColumns {
+		len(req.Columns) == 0 || len(req.Columns) > scopedMutationMaxColumns ||
+		len(req.AddFiles) > scopedScanMaxFiles ||
+		(req.ExpectedTableUUID != "" && (!req.Replace || !isCanonicalLowerUUID(req.ExpectedTableUUID))) {
 		scopedNamespaceRefusal(w, http.StatusBadRequest)
 		return
 	}
@@ -434,6 +439,29 @@ func (s *Server) createScopedTable(w http.ResponseWriter, r *http.Request, targe
 			}
 		}
 		seenCols[col.Name] = true
+	}
+	var totalAddedRecords, totalAddedBytes int64
+	seenPaths := make(map[string]struct{}, len(req.AddFiles))
+	for _, f := range req.AddFiles {
+		if f.RecordCount < 0 || f.FileSizeBytes < 0 || (f.FooterSize != nil && *f.FooterSize < 0) {
+			scopedNamespaceRefusal(w, http.StatusBadRequest)
+			return
+		}
+		if _, dup := seenPaths[f.Path]; dup {
+			scopedNamespaceRefusal(w, http.StatusBadRequest)
+			return
+		}
+		if !rsa.allowsPrimaryCatalogWriteLocation(target.catalog, f.Path) {
+			scopedNamespaceRefusal(w, http.StatusForbidden)
+			return
+		}
+		if totalAddedRecords > math.MaxInt64-f.RecordCount || totalAddedBytes > math.MaxInt64-f.FileSizeBytes {
+			scopedNamespaceRefusal(w, http.StatusBadRequest)
+			return
+		}
+		seenPaths[f.Path] = struct{}{}
+		totalAddedRecords += f.RecordCount
+		totalAddedBytes += f.FileSizeBytes
 	}
 	if status := s.scopedNamespaceOwned(r.Context(), target.tenant, t, getManifest); status != 0 {
 		scopedNamespaceRefusal(w, status)
@@ -458,47 +486,134 @@ WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
 			Args:            createTableLiveArgs,
 			ExpectScalarInt: int64Ptr(1),
 		},
-		// 1: table name does not already exist live in namespace
-		{
+	}
+	firstConflictIdx := len(stmts)
+	// Never collide with a live view in the same namespace.
+	stmts = append(stmts, Statement{
+		SQL:             `SELECT COUNT(*) FROM views WHERE namespace = ? COLLATE BINARY AND name = ? COLLATE BINARY AND dropped_snapshot IS NULL`,
+		Args:            []any{target.namespace, req.Name},
+		ExpectScalarInt: int64Ptr(0),
+	})
+	if !req.Replace {
+		// Table name must not already exist live in namespace (409 Conflict).
+		stmts = append(stmts, Statement{
 			SQL:             `SELECT COUNT(*) FROM tables WHERE namespace = ? COLLATE BINARY AND name = ? COLLATE BINARY AND dropped_snapshot IS NULL`,
 			Args:            []any{target.namespace, req.Name},
 			ExpectScalarInt: int64Ptr(0),
-		},
-		// 2: allocate snapshot, schema_version, table_id
-		{
-			SQL:            `UPDATE meta SET next_snapshot = next_snapshot + 1, schema_version = schema_version + 1, next_table_id = next_table_id + 1 WHERE id = 1 AND name = ? COLLATE BINARY AND dropping = 0`,
-			Args:           []any{target.catalog},
+		})
+	} else if req.ExpectedTableUUID != "" {
+		// Guarded replacement: the existing live table must match expected_table_uuid (409 on race).
+		stmts = append(stmts, Statement{
+			SQL:             `SELECT COUNT(*) FROM tables WHERE namespace = ? COLLATE BINARY AND name = ? COLLATE BINARY AND dropped_snapshot IS NULL AND table_uuid = ? COLLATE BINARY`,
+			Args:            []any{target.namespace, req.Name, req.ExpectedTableUUID},
+			ExpectScalarInt: int64Ptr(1),
+		})
+	}
+	for _, f := range req.AddFiles {
+		stmts = append(stmts,
+			Statement{
+				SQL:             `SELECT COUNT(*) FROM removals WHERE path = ? COLLATE BINARY AND drained_at IS NULL`,
+				Args:            []any{f.Path},
+				ExpectScalarInt: int64Ptr(0),
+			},
+			Statement{
+				SQL:             `SELECT COUNT(*) FROM files WHERE path = ? COLLATE BINARY`,
+				Args:            []any{f.Path},
+				ExpectScalarInt: int64Ptr(0),
+			},
+			Statement{
+				SQL:             `SELECT COUNT(*) FROM dvs WHERE path = ? COLLATE BINARY`,
+				Args:            []any{f.Path},
+				ExpectScalarInt: int64Ptr(0),
+			},
+		)
+	}
+	lastConflictIdx := len(stmts) - 1
+
+	fileIDIncrement := int64(len(req.AddFiles))
+	// Allocate snapshot, schema_version, table_id, and file_ids.
+	stmts = append(stmts,
+		Statement{
+			SQL:            `UPDATE meta SET next_snapshot = next_snapshot + 1, schema_version = schema_version + 1, next_table_id = next_table_id + 1, next_file_id = next_file_id + ? WHERE id = 1 AND name = ? COLLATE BINARY AND dropping = 0`,
+			Args:           []any{fileIDIncrement, target.catalog},
 			ExpectAffected: int64Ptr(1),
 		},
-		// 3: snapshot row
-		{
-			SQL:  `INSERT INTO snapshots(id, ts, author, message, schema_version) SELECT next_snapshot - 1, ?, NULL, 'create table', schema_version FROM meta WHERE id = 1`,
-			Args: []any{nowTS},
+		Statement{
+			SQL:  `INSERT INTO snapshots(id, ts, author, message, schema_version) SELECT next_snapshot - 1, ?, NULL, ?, schema_version FROM meta WHERE id = 1`,
+			Args: []any{nowTS, map[bool]string{true: "replace table", false: "create table"}[req.Replace]},
 		},
-		// 4: tables row
-		{
+	)
+	if req.Replace {
+		// Atomically retire any existing live incarnation of (namespace, name) at this snapshot.
+		stmts = append(stmts,
+			Statement{
+				SQL: `INSERT INTO changes(snapshot_id, kind, object_id)
+SELECT m.next_snapshot - 1, 'table_dropped', t.id
+FROM meta AS m JOIN tables AS t ON 1 = 1
+WHERE m.id = 1 AND t.namespace = ? COLLATE BINARY AND t.name = ? COLLATE BINARY AND t.dropped_snapshot IS NULL`,
+				Args: []any{target.namespace, req.Name},
+			},
+			Statement{
+				SQL: `UPDATE columns SET end_snapshot = (SELECT next_snapshot - 1 FROM meta WHERE id = 1)
+WHERE table_id IN (SELECT id FROM tables WHERE namespace = ? COLLATE BINARY AND name = ? COLLATE BINARY AND dropped_snapshot IS NULL)
+  AND end_snapshot IS NULL`,
+				Args: []any{target.namespace, req.Name},
+			},
+			Statement{
+				SQL: `UPDATE table_versions SET end_snapshot = (SELECT next_snapshot - 1 FROM meta WHERE id = 1)
+WHERE table_id IN (SELECT id FROM tables WHERE namespace = ? COLLATE BINARY AND name = ? COLLATE BINARY AND dropped_snapshot IS NULL)
+  AND end_snapshot IS NULL`,
+				Args: []any{target.namespace, req.Name},
+			},
+			Statement{
+				SQL: `UPDATE tables SET dropped_snapshot = (SELECT next_snapshot - 1 FROM meta WHERE id = 1)
+WHERE namespace = ? COLLATE BINARY AND name = ? COLLATE BINARY AND dropped_snapshot IS NULL`,
+				Args: []any{target.namespace, req.Name},
+			},
+		)
+	}
+	stmts = append(stmts,
+		Statement{
 			SQL: `INSERT INTO tables(id, namespace_id, namespace, name, table_uuid, comment, next_row_id, next_field_id, schema_version, created_snapshot)
-SELECT m.next_table_id - 1, n.id, n.name, ?, ?, ?, 0, ?, 0, m.next_snapshot - 1
+SELECT m.next_table_id - 1, n.id, n.name, ?, ?, ?, ?, ?, 0, m.next_snapshot - 1
 FROM meta AS m JOIN namespaces AS n ON 1 = 1
 WHERE m.id = 1 AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL`,
-			Args: []any{req.Name, tableUUID, commentArg, int64(len(req.Columns) + 1), target.namespace},
+			Args: []any{req.Name, tableUUID, commentArg, totalAddedRecords, int64(len(req.Columns) + 1), target.namespace},
 		},
-		// 5: table_versions row
-		{
+		Statement{
 			SQL: `INSERT INTO table_versions(table_id, namespace_id, namespace, name, comment, begin_snapshot)
 SELECT m.next_table_id - 1, n.id, n.name, ?, ?, m.next_snapshot - 1
 FROM meta AS m JOIN namespaces AS n ON 1 = 1
 WHERE m.id = 1 AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL`,
 			Args: []any{req.Name, commentArg, target.namespace},
 		},
-		// 6: table_totals row
-		{
-			SQL: `INSERT INTO table_totals(table_id, record_count, file_count, file_size_bytes) SELECT next_table_id - 1, 0, 0, 0 FROM meta WHERE id = 1`,
+		Statement{
+			SQL:  `INSERT INTO table_totals(table_id, record_count, file_count, file_size_bytes) SELECT next_table_id - 1, ?, ?, ? FROM meta WHERE id = 1`,
+			Args: []any{totalAddedRecords, int64(len(req.AddFiles)), totalAddedBytes},
 		},
-		// 7: change row
-		{
+		Statement{
 			SQL: `INSERT INTO changes(snapshot_id, kind, object_id) SELECT next_snapshot - 1, 'table_created', next_table_id - 1 FROM meta WHERE id = 1`,
 		},
+	)
+	var rowOffset int64
+	for i, f := range req.AddFiles {
+		idOffset := fileIDIncrement - int64(i)
+		var footerArg any
+		if f.FooterSize != nil {
+			footerArg = *f.FooterSize
+		}
+		stmts = append(stmts, Statement{
+			SQL: `INSERT INTO files(id, table_id, begin_snapshot, end_snapshot, record_count, file_size_bytes, footer_size, row_id_start, explicit_row_ids, stats_state, file_format, path)
+SELECT m.next_file_id - ?, m.next_table_id - 1, m.next_snapshot - 1, NULL, ?, ?, ?, ?, 0, 'pending', 'parquet', ?
+FROM meta AS m WHERE m.id = 1`,
+			Args: []any{idOffset, f.RecordCount, f.FileSizeBytes, footerArg, rowOffset, f.Path},
+		})
+		rowOffset += f.RecordCount
+	}
+	if len(req.AddFiles) > 0 {
+		stmts = append(stmts, Statement{
+			SQL: `INSERT INTO changes(snapshot_id, kind, object_id) SELECT next_snapshot - 1, 'table_inserted_into', next_table_id - 1 FROM meta WHERE id = 1`,
+		})
 	}
 	colDTOs := make([]scopedColumnDTO, 0, len(req.Columns))
 	for i, col := range req.Columns {
@@ -535,6 +650,8 @@ SELECT next_table_id - 1, ?, NULL, ?, ?, ?, ?, ?, ?, next_snapshot - 1 FROM meta
 			Comment:    col.Comment,
 		})
 	}
+	fileCountVal := int64(len(req.AddFiles))
+	zeroDel := int64(0)
 	// Verify encoded response fits within scopedTableResponseLimit before committing.
 	preview, err := json.Marshal(scopedTableDTO{
 		NamespaceID:    math.MaxInt64,
@@ -545,6 +662,10 @@ SELECT next_table_id - 1, ?, NULL, ?, ?, ?, ?, ?, ?, next_snapshot - 1 FROM meta
 		Name:           req.Name,
 		ReadSnapshotID: math.MaxInt64,
 		Columns:        colDTOs,
+		RecordCount:    &totalAddedRecords,
+		FileCount:      &fileCountVal,
+		FileSizeBytes:  &totalAddedBytes,
+		DeleteCount:    &zeroDel,
 	})
 	if err != nil || len(preview) > scopedTableResponseLimit {
 		scopedNamespaceRefusal(w, http.StatusBadRequest)
@@ -564,7 +685,7 @@ WHERE m.id = 1 AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL`,
 	if err != nil {
 		var expErr *ExpectFailedError
 		if errors.As(err, &expErr) {
-			if expErr.Index == 1 {
+			if expErr.Index >= firstConflictIdx && expErr.Index <= lastConflictIdx {
 				scopedNamespaceRefusal(w, http.StatusConflict)
 				return
 			}
@@ -600,6 +721,10 @@ WHERE m.id = 1 AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL`,
 		Name:           req.Name,
 		ReadSnapshotID: snap,
 		Columns:        colDTOs,
+		RecordCount:    &totalAddedRecords,
+		FileCount:      &fileCountVal,
+		FileSizeBytes:  &totalAddedBytes,
+		DeleteCount:    &zeroDel,
 	}, scopedTableResponseLimit)
 }
 

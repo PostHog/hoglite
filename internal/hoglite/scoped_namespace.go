@@ -225,6 +225,20 @@ func (s *Server) serveScopedNamespace(w http.ResponseWriter, r *http.Request) {
 			s.dropScopedTable(w, r, target, rsa, t, getManifest)
 		case scopedMetadataKindCommitTable:
 			s.commitScopedTable(w, r, target, rsa, t, getManifest)
+		case scopedMetadataKindAlterTable:
+			s.alterScopedTable(w, r, target, rsa, t, getManifest)
+		case scopedMetadataKindTruncateTable:
+			s.truncateScopedTable(w, r, target, rsa, t, getManifest)
+		case scopedMetadataKindViews:
+			s.readScopedViews(w, r, target, rsa, t, getManifest)
+		case scopedMetadataKindCreateView:
+			s.createScopedView(w, r, target, rsa, t, getManifest)
+		case scopedMetadataKindView:
+			s.readScopedView(w, r, target, rsa, t, getManifest)
+		case scopedMetadataKindDropView:
+			s.dropScopedView(w, r, target, rsa, t, getManifest)
+		case scopedMetadataKindRenameView:
+			s.renameScopedView(w, r, target, rsa, t, getManifest)
 		default:
 			scopedNamespaceRefusal(w, http.StatusBadRequest)
 		}
