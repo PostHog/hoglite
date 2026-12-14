@@ -110,6 +110,7 @@ func (s *Server) alterScopedTable(w http.ResponseWriter, r *http.Request, target
 		scopedNamespaceRefusal(w, http.StatusBadRequest)
 		return
 	}
+	var addColumnNodes int
 	switch req.Op {
 	case "rename_table":
 		if !scopedIdentifierRe.MatchString(req.NewName) {
@@ -117,21 +118,16 @@ func (s *Server) alterScopedTable(w http.ResponseWriter, r *http.Request, target
 			return
 		}
 	case "add_column":
-		if req.Column == nil || !scopedIdentifierRe.MatchString(req.Column.Name) ||
-			strings.HasPrefix(strings.ToLower(req.Column.Name), "_hog") || !scopedColumnTypes[req.Column.Type] {
+		if req.Column == nil {
 			scopedNamespaceRefusal(w, http.StatusBadRequest)
 			return
 		}
-		if req.Column.Nullable != nil && !*req.Column.Nullable {
+		n, valid := validateScopedColumns([]createTableColumnReq{*req.Column}, true)
+		if !valid {
 			scopedNamespaceRefusal(w, http.StatusBadRequest)
 			return
 		}
-		if len(req.Column.TypeParams) > 0 {
-			if _, ok := parseScopedTypeParams(string(req.Column.TypeParams)); !ok {
-				scopedNamespaceRefusal(w, http.StatusBadRequest)
-				return
-			}
-		}
+		addColumnNodes = n
 	case "rename_column":
 		if !scopedIdentifierRe.MatchString(req.From) || !scopedIdentifierRe.MatchString(req.To) ||
 			strings.HasPrefix(strings.ToLower(req.To), "_hog") || req.From == req.To {
@@ -290,8 +286,8 @@ WHERE t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL
 				ExpectScalarInt: int64Ptr(0),
 			},
 			Statement{
-				SQL:             `SELECT CASE WHEN (SELECT COUNT(*) FROM columns AS c JOIN tables AS t ON c.table_id = t.id WHERE t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL AND c.parent_field_id IS NULL AND c.end_snapshot IS NULL) < ? THEN 1 ELSE 0 END`,
-				Args:            []any{req.TableUUID, int64(scopedMutationMaxColumns)},
+				SQL:             `SELECT CASE WHEN (SELECT COUNT(*) FROM columns AS c JOIN tables AS t ON c.table_id = t.id WHERE t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL AND c.end_snapshot IS NULL) + ? <= ? THEN 1 ELSE 0 END`,
+				Args:            []any{req.TableUUID, int64(addColumnNodes), int64(scopedMutationMaxColumns)},
 				ExpectScalarInt: int64Ptr(1),
 			},
 		)
@@ -385,30 +381,38 @@ WHERE m.id = 1 AND t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NUL
 			},
 		)
 	case "add_column":
-		var typeParamsArg any
-		if trimmed := bytes.TrimSpace(req.Column.TypeParams); len(trimmed) > 0 && string(trimmed) != "null" {
-			typeParamsArg = string(trimmed)
-		}
-		var commentArg any
-		if req.Column.Comment != "" {
-			commentArg = req.Column.Comment
-		}
+		flatAdd, _ := flattenScopedColumns([]createTableColumnReq{*req.Column}, 0)
+		count := int64(len(flatAdd))
 		stmts = append(stmts,
 			Statement{
-				SQL:            `UPDATE tables SET next_field_id = next_field_id + 1, schema_version = schema_version + 1 WHERE table_uuid = ? COLLATE BINARY AND dropped_snapshot IS NULL`,
-				Args:           []any{req.TableUUID},
+				SQL:            `UPDATE tables SET next_field_id = next_field_id + ?, schema_version = schema_version + 1 WHERE table_uuid = ? COLLATE BINARY AND dropped_snapshot IS NULL`,
+				Args:           []any{count, req.TableUUID},
 				ExpectAffected: int64Ptr(1),
 			},
-			Statement{
-				SQL: `INSERT INTO columns(table_id, field_id, parent_field_id, ordinal, name, type, type_params_json, nullable, comment, begin_snapshot)
-SELECT t.id, t.next_field_id - 1, NULL,
+		)
+		for _, col := range flatAdd {
+			fieldDelta := count - col.offset
+			if col.parentOffset < 0 {
+				stmts = append(stmts, Statement{
+					SQL: `INSERT INTO columns(table_id, field_id, parent_field_id, ordinal, name, type, type_params_json, nullable, comment, begin_snapshot)
+SELECT t.id, t.next_field_id - ?, NULL,
        COALESCE((SELECT MAX(ordinal) + 1 FROM columns WHERE table_id = t.id AND parent_field_id IS NULL AND end_snapshot IS NULL), 0),
-       ?, ?, ?, 1, ?, m.next_snapshot - 1
+       ?, ?, ?, ?, ?, m.next_snapshot - 1
 FROM meta AS m JOIN tables AS t ON 1 = 1
 WHERE m.id = 1 AND t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL`,
-				Args: []any{req.Column.Name, req.Column.Type, typeParamsArg, commentArg, req.TableUUID},
-			},
-		)
+					Args: []any{fieldDelta, col.name, col.colType, col.typeParamsArg, col.nullableInt, col.commentArg, req.TableUUID},
+				})
+			} else {
+				parentDelta := count - col.parentOffset
+				stmts = append(stmts, Statement{
+					SQL: `INSERT INTO columns(table_id, field_id, parent_field_id, ordinal, name, type, type_params_json, nullable, comment, begin_snapshot)
+SELECT t.id, t.next_field_id - ?, t.next_field_id - ?, ?, ?, ?, ?, ?, ?, m.next_snapshot - 1
+FROM meta AS m JOIN tables AS t ON 1 = 1
+WHERE m.id = 1 AND t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL`,
+					Args: []any{fieldDelta, parentDelta, col.ordinal, col.name, col.colType, col.typeParamsArg, col.nullableInt, col.commentArg, req.TableUUID},
+				})
+			}
+		}
 	case "rename_column":
 		stmts = append(stmts,
 			Statement{

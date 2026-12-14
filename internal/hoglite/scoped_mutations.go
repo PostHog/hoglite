@@ -35,6 +35,9 @@ var (
 		"timestamp_ns": true, "timestamptz": true, "string": true, "json": true,
 		"uuid": true, "binary": true, "variant": true,
 	}
+	scopedNestedColumnTypes = map[string]bool{
+		"list": true, "struct": true, "map": true,
+	}
 )
 
 type createNamespaceReq struct {
@@ -46,11 +49,187 @@ type dropNamespaceResp struct {
 }
 
 type createTableColumnReq struct {
-	Name       string          `json:"name"`
-	Type       string          `json:"type"`
-	TypeParams json.RawMessage `json:"type_params,omitempty"`
-	Nullable   *bool           `json:"nullable,omitempty"`
-	Comment    string          `json:"comment,omitempty"`
+	Name       string                 `json:"name"`
+	Type       string                 `json:"type"`
+	TypeParams json.RawMessage        `json:"type_params,omitempty"`
+	Nullable   *bool                  `json:"nullable,omitempty"`
+	Children   []createTableColumnReq `json:"children,omitempty"`
+	Comment    string                 `json:"comment,omitempty"`
+}
+
+type flattenedScopedColumn struct {
+	offset        int64
+	parentOffset  int64 // -1 for top-level roots
+	ordinal       int64
+	name          string
+	colType       string
+	typeParamsArg any
+	nullableInt   int64
+	commentArg    any
+}
+
+func normalizeScopedTypeParams(raw json.RawMessage) (json.RawMessage, any, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, nil, true
+	}
+	parsed, ok := parseScopedTypeParams(string(trimmed))
+	if !ok {
+		return nil, nil, false
+	}
+	if parsed == nil {
+		return nil, nil, true
+	}
+	return parsed, string(trimmed), true
+}
+
+// validateScopedColumns validates a forest of create/add column definitions
+// (scalars plus nested list/map/struct trees) and returns the total node count.
+func validateScopedColumns(cols []createTableColumnReq, requireNullableForAdd bool) (int, bool) {
+	if len(cols) == 0 {
+		return 0, false
+	}
+	totalNodes := 0
+	var walkSiblings func(items []createTableColumnReq, depth int, syntheticallyNamed bool, parentType string) bool
+	walkSiblings = func(items []createTableColumnReq, depth int, syntheticallyNamed bool, parentType string) bool {
+		if depth > scopedColumnMaxDepth {
+			return false
+		}
+		seen := make(map[string]bool, len(items))
+		for i, col := range items {
+			totalNodes++
+			if totalNodes > scopedMutationMaxColumns {
+				return false
+			}
+			if !syntheticallyNamed {
+				if !scopedIdentifierRe.MatchString(col.Name) || strings.HasPrefix(col.Name, "_hog") {
+					return false
+				}
+			}
+			if seen[col.Name] {
+				return false
+			}
+			seen[col.Name] = true
+
+			isScalar := scopedColumnTypes[col.Type]
+			isNested := scopedNestedColumnTypes[col.Type]
+			if !isScalar && !isNested {
+				return false
+			}
+			trimmedParams := bytes.TrimSpace(col.TypeParams)
+			hasNonNullParams := len(trimmedParams) > 0 && string(trimmedParams) != "null"
+			if isNested && hasNonNullParams {
+				return false
+			}
+			if _, _, ok := normalizeScopedTypeParams(col.TypeParams); !ok {
+				return false
+			}
+
+			nullable := true
+			if col.Nullable != nil {
+				nullable = *col.Nullable
+			}
+			isMapKey := parentType == "map" && i == 0
+			if requireNullableForAdd && !nullable && !isMapKey {
+				return false
+			}
+
+			if isScalar {
+				if len(col.Children) > 0 {
+					return false
+				}
+				continue
+			}
+
+			switch col.Type {
+			case "list":
+				if len(col.Children) != 1 || col.Children[0].Name != "element" {
+					return false
+				}
+				if !walkSiblings(col.Children, depth+1, true, "list") {
+					return false
+				}
+			case "map":
+				if len(col.Children) != 2 || col.Children[0].Name != "key" || col.Children[1].Name != "value" {
+					return false
+				}
+				// Iceberg/Parquet map keys are non-nullable (REQUIRED).
+				if col.Children[0].Nullable == nil || *col.Children[0].Nullable {
+					return false
+				}
+				if !walkSiblings(col.Children, depth+1, true, "map") {
+					return false
+				}
+			case "struct":
+				if len(col.Children) == 0 {
+					return false
+				}
+				if !walkSiblings(col.Children, depth+1, false, "struct") {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if !walkSiblings(cols, 0, false, "") {
+		return 0, false
+	}
+	return totalNodes, true
+}
+
+// flattenScopedColumns assigns pre-order offsets (0..totalNodes-1) and builds
+// nested scopedColumnDTOs starting at baseFieldID. Pre-order guarantees
+// parent_field_id < field_id for every child row.
+func flattenScopedColumns(cols []createTableColumnReq, baseFieldID int64) ([]flattenedScopedColumn, []scopedColumnDTO) {
+	flat := make([]flattenedScopedColumn, 0, len(cols))
+	var walk func(items []createTableColumnReq, parentOffset int64) []scopedColumnDTO
+	walk = func(items []createTableColumnReq, parentOffset int64) []scopedColumnDTO {
+		dtos := make([]scopedColumnDTO, 0, len(items))
+		for i, col := range items {
+			offset := int64(len(flat))
+			ordinal := int64(i)
+			nullable := true
+			if col.Nullable != nil {
+				nullable = *col.Nullable
+			}
+			nullableInt := int64(0)
+			if nullable {
+				nullableInt = 1
+			}
+			parsedParams, typeParamsArg, _ := normalizeScopedTypeParams(col.TypeParams)
+			var colCommentArg any
+			if col.Comment != "" {
+				colCommentArg = col.Comment
+			}
+			flat = append(flat, flattenedScopedColumn{
+				offset:        offset,
+				parentOffset:  parentOffset,
+				ordinal:       ordinal,
+				name:          col.Name,
+				colType:       col.Type,
+				typeParamsArg: typeParamsArg,
+				nullableInt:   nullableInt,
+				commentArg:    colCommentArg,
+			})
+			var children []scopedColumnDTO
+			if len(col.Children) > 0 {
+				children = walk(col.Children, offset)
+			}
+			dtos = append(dtos, scopedColumnDTO{
+				FieldID:    baseFieldID + offset,
+				Ordinal:    ordinal,
+				Name:       col.Name,
+				Type:       col.Type,
+				TypeParams: parsedParams,
+				Nullable:   nullable,
+				Children:   children,
+				Comment:    col.Comment,
+			})
+		}
+		return dtos
+	}
+	dtos := walk(cols, -1)
+	return flat, dtos
 }
 
 type createTableReq struct {
@@ -425,20 +604,10 @@ func (s *Server) createScopedTable(w http.ResponseWriter, r *http.Request, targe
 		scopedNamespaceRefusal(w, http.StatusBadRequest)
 		return
 	}
-	seenCols := make(map[string]bool, len(req.Columns))
-	for _, col := range req.Columns {
-		if !scopedIdentifierRe.MatchString(col.Name) || strings.HasPrefix(col.Name, "_hog") ||
-			seenCols[col.Name] || !scopedColumnTypes[col.Type] {
-			scopedNamespaceRefusal(w, http.StatusBadRequest)
-			return
-		}
-		if len(col.TypeParams) > 0 {
-			if _, ok := parseScopedTypeParams(string(col.TypeParams)); !ok {
-				scopedNamespaceRefusal(w, http.StatusBadRequest)
-				return
-			}
-		}
-		seenCols[col.Name] = true
+	totalColumnNodes, ok := validateScopedColumns(req.Columns, false)
+	if !ok {
+		scopedNamespaceRefusal(w, http.StatusBadRequest)
+		return
 	}
 	var totalAddedRecords, totalAddedBytes int64
 	seenPaths := make(map[string]struct{}, len(req.AddFiles))
@@ -578,7 +747,7 @@ WHERE namespace = ? COLLATE BINARY AND name = ? COLLATE BINARY AND dropped_snaps
 SELECT m.next_table_id - 1, n.id, n.name, ?, ?, ?, ?, ?, 0, m.next_snapshot - 1
 FROM meta AS m JOIN namespaces AS n ON 1 = 1
 WHERE m.id = 1 AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL`,
-			Args: []any{req.Name, tableUUID, commentArg, totalAddedRecords, int64(len(req.Columns) + 1), target.namespace},
+			Args: []any{req.Name, tableUUID, commentArg, totalAddedRecords, int64(totalColumnNodes + 1), target.namespace},
 		},
 		Statement{
 			SQL: `INSERT INTO table_versions(table_id, namespace_id, namespace, name, comment, begin_snapshot)
@@ -615,39 +784,17 @@ FROM meta AS m WHERE m.id = 1`,
 			SQL: `INSERT INTO changes(snapshot_id, kind, object_id) SELECT next_snapshot - 1, 'table_inserted_into', next_table_id - 1 FROM meta WHERE id = 1`,
 		})
 	}
-	colDTOs := make([]scopedColumnDTO, 0, len(req.Columns))
-	for i, col := range req.Columns {
-		fieldID := int64(i + 1)
-		ordinal := int64(i)
-		nullable := true
-		if col.Nullable != nil {
-			nullable = *col.Nullable
-		}
-		nullableInt := int64(0)
-		if nullable {
-			nullableInt = 1
-		}
-		var typeParamsArg any
-		if trimmed := bytes.TrimSpace(col.TypeParams); len(trimmed) > 0 && string(trimmed) != "null" {
-			typeParamsArg = string(trimmed)
-		}
-		var colCommentArg any
-		if col.Comment != "" {
-			colCommentArg = col.Comment
+	flatCols, colDTOs := flattenScopedColumns(req.Columns, 1)
+	for _, col := range flatCols {
+		fieldID := col.offset + 1
+		var parentFieldID any
+		if col.parentOffset >= 0 {
+			parentFieldID = col.parentOffset + 1
 		}
 		stmts = append(stmts, Statement{
 			SQL: `INSERT INTO columns(table_id, field_id, parent_field_id, ordinal, name, type, type_params_json, nullable, comment, begin_snapshot)
-SELECT next_table_id - 1, ?, NULL, ?, ?, ?, ?, ?, ?, next_snapshot - 1 FROM meta WHERE id = 1`,
-			Args: []any{fieldID, ordinal, col.Name, col.Type, typeParamsArg, nullableInt, colCommentArg},
-		})
-		colDTOs = append(colDTOs, scopedColumnDTO{
-			FieldID:    fieldID,
-			Ordinal:    ordinal,
-			Name:       col.Name,
-			Type:       col.Type,
-			TypeParams: col.TypeParams,
-			Nullable:   nullable,
-			Comment:    col.Comment,
+SELECT next_table_id - 1, ?, ?, ?, ?, ?, ?, ?, ?, next_snapshot - 1 FROM meta WHERE id = 1`,
+			Args: []any{fieldID, parentFieldID, col.ordinal, col.name, col.colType, col.typeParamsArg, col.nullableInt, col.commentArg},
 		})
 	}
 	fileCountVal := int64(len(req.AddFiles))
