@@ -3,6 +3,7 @@ package hoglite
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -492,4 +493,485 @@ FROM columns WHERE table_id = ? AND name = 'meta' AND end_snapshot IS NULL LIMIT
 		ExpectedDialect: "trino",
 	})
 	scopedNamespaceWantCode(t, wForeignOverwrite, http.StatusConflict, "conflict")
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func TestScopedNestedColumnsCreateAlterDrop(t *testing.T) {
+	f, s3fx, spy, _, tenant, srv := newScopedTableScanHarness(t)
+	spy.denyManifest.Store(true)
+	upgradeScopedMutationCatalog(t, tenant, false)
+	scopedNamespaceWrite(t, tenant, "add-next-view-id-nested",
+		Statement{SQL: `ALTER TABLE meta ADD COLUMN next_view_id INTEGER NOT NULL DEFAULT 1`},
+	)
+
+	h := srv.Handler()
+	base := "/v1/t/" + readSessionTestTenant + "/metadata/v1/catalogs/" + readSessionTestCatalog
+
+	readOnlyTok := scopedTableScanToken(t, f, s3fx, "42",
+		"ASIAEXAMPLEALICE0040", "secret-ro-nested", "session-ro-nested", nil)
+	writeTok := scopedTableScanToken(t, f, s3fx, "42",
+		"ASIAEXAMPLEALICE0041", "secret-w-nested", "session-w-nested", func(c map[string]any) {
+			c["cat"] = map[string]any{readSessionTestCatalog: []string{"read", "write"}}
+			c["prd"] = map[string]any{"team_id": map[string]string{"42": "write"}}
+			grants := c["grants"].([]map[string]any)
+			grants[0]["prefix"] = "tables/team_id=42/"
+			grants[0]["actions"] = readSessionWriteActions
+		})
+
+	// 1. Create table with list, map, struct, and deeply nested combinations,
+	// including Trino's explicit `"type_params": null` wire shape.
+	// Expected pre-order field IDs:
+	//  1: id (string)
+	//  2: tags (list)
+	//  3:   element (string)
+	//  4: attrs (map)
+	//  5:   key (string, nullable=false)
+	//  6:   value (long, nullable=true)
+	//  7: meta (struct)
+	//  8:   score (int)
+	//  9:   items (list)
+	// 10:     element (struct)
+	// 11:       k (string)
+	// 12:       m (map)
+	// 13:         key (string, nullable=false)
+	// 14:         value (list)
+	// 15:           element (long)
+	w := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables", writeTok, createTableReq{
+		Name: "nested_items",
+		Columns: []createTableColumnReq{
+			{Name: "id", Type: "string", TypeParams: json.RawMessage("null"), Nullable: boolPtr(true)},
+			{
+				Name:       "tags",
+				Type:       "list",
+				TypeParams: json.RawMessage("null"),
+				Nullable:   boolPtr(true),
+				Children: []createTableColumnReq{
+					{Name: "element", Type: "string", TypeParams: json.RawMessage("null"), Nullable: boolPtr(true)},
+				},
+			},
+			{
+				Name:       "attrs",
+				Type:       "map",
+				TypeParams: json.RawMessage("null"),
+				Nullable:   boolPtr(true),
+				Children: []createTableColumnReq{
+					{Name: "key", Type: "string", TypeParams: json.RawMessage("null"), Nullable: boolPtr(false)},
+					{Name: "value", Type: "long", TypeParams: json.RawMessage("null"), Nullable: boolPtr(true)},
+				},
+			},
+			{
+				Name:       "meta",
+				Type:       "struct",
+				TypeParams: json.RawMessage("null"),
+				Nullable:   boolPtr(true),
+				Children: []createTableColumnReq{
+					{Name: "score", Type: "int", Nullable: boolPtr(true)},
+					{
+						Name: "items",
+						Type: "list",
+						Children: []createTableColumnReq{
+							{
+								Name: "element",
+								Type: "struct",
+								Children: []createTableColumnReq{
+									{Name: "k", Type: "string"},
+									{
+										Name: "m",
+										Type: "map",
+										Children: []createTableColumnReq{
+											{Name: "key", Type: "string", Nullable: boolPtr(false)},
+											{
+												Name: "value",
+												Type: "list",
+												Children: []createTableColumnReq{
+													{Name: "element", Type: "long"},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		AddFiles: []commitAddFileReq{
+			{Path: "s3://example-customer/tables/team_id=42/nested-1.parquet", RecordCount: 10, FileSizeBytes: 512},
+		},
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create nested table status=%d body=%s", w.Code, w.Body.String())
+	}
+	var created scopedTableDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if len(created.Columns) != 4 {
+		t.Fatalf("created columns=%d want 4", len(created.Columns))
+	}
+
+	// Read back via GET and confirm exact tree round-trip and field IDs.
+	wGet := scopedNamespaceCall(t, h, base+"/namespaces/reports/tables/nested_items", readOnlyTok)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("get nested table status=%d body=%s", wGet.Code, wGet.Body.String())
+	}
+	var readBack scopedTableDTO
+	if err := json.Unmarshal(wGet.Body.Bytes(), &readBack); err != nil {
+		t.Fatal(err)
+	}
+	createdColsJSON, _ := json.Marshal(created.Columns)
+	readBackColsJSON, _ := json.Marshal(readBack.Columns)
+	if string(createdColsJSON) != string(readBackColsJSON) {
+		t.Fatalf("create vs GET column tree mismatch:\ncreate=%s\n   get=%s", createdColsJSON, readBackColsJSON)
+	}
+	// Verify deepest element got field_id 15 (pre-order allocation).
+	deepest := readBack.Columns[3].Children[1].Children[0].Children[1].Children[1].Children[0]
+	if deepest.Name != "element" || deepest.Type != "long" || deepest.FieldID != 15 {
+		t.Fatalf("unexpected deepest child: %+v", deepest)
+	}
+	if readBack.Columns[2].Children[0].Nullable {
+		t.Fatalf("expected map key to be non-nullable, got %+v", readBack.Columns[2].Children[0])
+	}
+
+	// 2. ALTER TABLE ADD COLUMN with nested list and map (field IDs must continue at 16).
+	wAddList := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables/nested_items/alter", writeTok, alterTableReq{
+		TableUUID: created.TableUUID,
+		Op:        "add_column",
+		Column: &createTableColumnReq{
+			Name:       "extra_ids",
+			Type:       "list",
+			TypeParams: json.RawMessage("null"),
+			Nullable:   boolPtr(true),
+			Children: []createTableColumnReq{
+				{Name: "element", Type: "int", Nullable: boolPtr(true)},
+			},
+		},
+	})
+	if wAddList.Code != http.StatusOK {
+		t.Fatalf("add_column list status=%d body=%s", wAddList.Code, wAddList.Body.String())
+	}
+
+	wAddMap := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables/nested_items/alter", writeTok, alterTableReq{
+		TableUUID: created.TableUUID,
+		Op:        "add_column",
+		Column: &createTableColumnReq{
+			Name:     "labels",
+			Type:     "map",
+			Nullable: boolPtr(true),
+			Children: []createTableColumnReq{
+				{Name: "key", Type: "string", Nullable: boolPtr(false)},
+				{Name: "value", Type: "string", Nullable: boolPtr(true)},
+			},
+		},
+	})
+	if wAddMap.Code != http.StatusOK {
+		t.Fatalf("add_column map status=%d body=%s", wAddMap.Code, wAddMap.Body.String())
+	}
+
+	wGetAfterAdd := scopedNamespaceCall(t, h, base+"/namespaces/reports/tables/nested_items", readOnlyTok)
+	if wGetAfterAdd.Code != http.StatusOK {
+		t.Fatalf("get after add_column status=%d body=%s", wGetAfterAdd.Code, wGetAfterAdd.Body.String())
+	}
+	var afterAdd scopedTableDTO
+	if err := json.Unmarshal(wGetAfterAdd.Body.Bytes(), &afterAdd); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterAdd.Columns) != 6 {
+		t.Fatalf("expected 6 columns after adds, got %d", len(afterAdd.Columns))
+	}
+	if afterAdd.Columns[4].FieldID != 16 || len(afterAdd.Columns[4].Children) != 1 || afterAdd.Columns[4].Children[0].FieldID != 17 {
+		t.Fatalf("unexpected added list column field IDs: %+v", afterAdd.Columns[4])
+	}
+	if afterAdd.Columns[5].FieldID != 18 || len(afterAdd.Columns[5].Children) != 2 ||
+		afterAdd.Columns[5].Children[0].FieldID != 19 || afterAdd.Columns[5].Children[0].Nullable ||
+		afterAdd.Columns[5].Children[1].FieldID != 20 || !afterAdd.Columns[5].Children[1].Nullable {
+		t.Fatalf("unexpected added map column: %+v", afterAdd.Columns[5])
+	}
+
+	// add_column rejects non-nullable non-key descendants (e.g. non-nullable list element).
+	wBadAdd := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables/nested_items/alter", writeTok, alterTableReq{
+		TableUUID: created.TableUUID,
+		Op:        "add_column",
+		Column: &createTableColumnReq{
+			Name:     "bad_list",
+			Type:     "list",
+			Nullable: boolPtr(true),
+			Children: []createTableColumnReq{
+				{Name: "element", Type: "string", Nullable: boolPtr(false)},
+			},
+		},
+	})
+	scopedNamespaceWantCode(t, wBadAdd, http.StatusBadRequest, "invalid_request")
+
+	// 3. ALTER TABLE DROP COLUMN on nested column closes parent + all descendants cleanly.
+	wDrop := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables/nested_items/alter", writeTok, alterTableReq{
+		TableUUID: created.TableUUID,
+		Op:        "drop_column",
+		Name:      "meta",
+	})
+	if wDrop.Code != http.StatusOK {
+		t.Fatalf("drop nested column status=%d body=%s", wDrop.Code, wDrop.Body.String())
+	}
+	wGetAfterDrop := scopedNamespaceCall(t, h, base+"/namespaces/reports/tables/nested_items", readOnlyTok)
+	if wGetAfterDrop.Code != http.StatusOK {
+		t.Fatalf("get after drop nested column status=%d body=%s", wGetAfterDrop.Code, wGetAfterDrop.Body.String())
+	}
+	var afterDrop scopedTableDTO
+	if err := json.Unmarshal(wGetAfterDrop.Body.Bytes(), &afterDrop); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterDrop.Columns) != 5 {
+		t.Fatalf("expected 5 columns after dropping meta, got %d", len(afterDrop.Columns))
+	}
+
+	// 4. Validation refusals for malformed nested definitions.
+	badCases := []struct {
+		name string
+		col  createTableColumnReq
+	}{
+		{
+			name: "list_no_children",
+			col:  createTableColumnReq{Name: "c", Type: "list"},
+		},
+		{
+			name: "list_wrong_child_name",
+			col: createTableColumnReq{
+				Name:     "c",
+				Type:     "list",
+				Children: []createTableColumnReq{{Name: "item", Type: "string"}},
+			},
+		},
+		{
+			name: "list_two_children",
+			col: createTableColumnReq{
+				Name: "c",
+				Type: "list",
+				Children: []createTableColumnReq{
+					{Name: "element", Type: "string"},
+					{Name: "extra", Type: "string"},
+				},
+			},
+		},
+		{
+			name: "map_nullable_key",
+			col: createTableColumnReq{
+				Name: "c",
+				Type: "map",
+				Children: []createTableColumnReq{
+					{Name: "key", Type: "string", Nullable: boolPtr(true)},
+					{Name: "value", Type: "string"},
+				},
+			},
+		},
+		{
+			name: "map_missing_key_nullable_flag",
+			col: createTableColumnReq{
+				Name: "c",
+				Type: "map",
+				Children: []createTableColumnReq{
+					{Name: "key", Type: "string"},
+					{Name: "value", Type: "string"},
+				},
+			},
+		},
+		{
+			name: "map_wrong_child_names",
+			col: createTableColumnReq{
+				Name: "c",
+				Type: "map",
+				Children: []createTableColumnReq{
+					{Name: "k", Type: "string", Nullable: boolPtr(false)},
+					{Name: "v", Type: "string"},
+				},
+			},
+		},
+		{
+			name: "struct_empty",
+			col:  createTableColumnReq{Name: "c", Type: "struct"},
+		},
+		{
+			name: "struct_duplicate_fields",
+			col: createTableColumnReq{
+				Name: "c",
+				Type: "struct",
+				Children: []createTableColumnReq{
+					{Name: "a", Type: "int"},
+					{Name: "a", Type: "string"},
+				},
+			},
+		},
+		{
+			name: "struct_reserved_hog_field",
+			col: createTableColumnReq{
+				Name:     "c",
+				Type:     "struct",
+				Children: []createTableColumnReq{{Name: "_hog_id", Type: "int"}},
+			},
+		},
+		{
+			name: "scalar_with_children",
+			col: createTableColumnReq{
+				Name:     "c",
+				Type:     "string",
+				Children: []createTableColumnReq{{Name: "element", Type: "string"}},
+			},
+		},
+		{
+			name: "container_with_type_params",
+			col: createTableColumnReq{
+				Name:       "c",
+				Type:       "list",
+				TypeParams: json.RawMessage(`{"precision":10}`),
+				Children:   []createTableColumnReq{{Name: "element", Type: "string"}},
+			},
+		},
+		{
+			name: "container_with_empty_type_params",
+			col: createTableColumnReq{
+				Name:       "c",
+				Type:       "list",
+				TypeParams: json.RawMessage(`{}`),
+				Children:   []createTableColumnReq{{Name: "element", Type: "string"}},
+			},
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			wBad := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables", writeTok, createTableReq{
+				Name:    "bad_" + tc.name,
+				Columns: []createTableColumnReq{tc.col},
+			})
+			scopedNamespaceWantCode(t, wBad, http.StatusBadRequest, "invalid_request")
+		})
+	}
+
+	// Depth > scopedColumnMaxDepth rejected.
+	deep := createTableColumnReq{Name: "element", Type: "int"}
+	for i := 0; i < scopedColumnMaxDepth+1; i++ {
+		name := "element"
+		if i == scopedColumnMaxDepth {
+			name = "too_deep"
+		}
+		deep = createTableColumnReq{Name: name, Type: "list", Children: []createTableColumnReq{deep}}
+	}
+	wTooDeep := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables", writeTok, createTableReq{
+		Name:    "too_deep_tbl",
+		Columns: []createTableColumnReq{deep},
+	})
+	scopedNamespaceWantCode(t, wTooDeep, http.StatusBadRequest, "invalid_request")
+
+	// Total nested nodes > scopedMutationMaxColumns rejected (1024 children + 1 root = 1025 > 1024).
+	wideChildren := make([]createTableColumnReq, scopedMutationMaxColumns)
+	for i := range wideChildren {
+		wideChildren[i] = createTableColumnReq{Name: "f" + strconv.Itoa(i), Type: "int"}
+	}
+	wTooWide := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables", writeTok, createTableReq{
+		Name:    "too_wide_tbl",
+		Columns: []createTableColumnReq{{Name: "wide", Type: "struct", Children: wideChildren}},
+	})
+	scopedNamespaceWantCode(t, wTooWide, http.StatusBadRequest, "invalid_request")
+
+	// 5. Explicit `"children": []` on a scalar column is rejected on both CREATE and ADD.
+	wEmptyChildrenCreate := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables", writeTok,
+		json.RawMessage(`{"name":"bad_empty_children","columns":[{"name":"s","type":"string","children":[]}]}`))
+	scopedNamespaceWantCode(t, wEmptyChildrenCreate, http.StatusBadRequest, "invalid_request")
+	wEmptyChildrenAdd := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables/nested_items/alter", writeTok,
+		json.RawMessage(`{"table_uuid":"`+created.TableUUID+`","op":"add_column","column":{"name":"s2","type":"string","nullable":true,"children":[]}}`))
+	scopedNamespaceWantCode(t, wEmptyChildrenAdd, http.StatusBadRequest, "invalid_request")
+
+	// 6. Live ALTER column-node cap: a nested ADD bringing live nodes to exactly
+	// scopedMutationMaxColumns (1024) succeeds, and a subsequent ADD returns 409
+	// leaving the schema unchanged.
+	initCols := make([]createTableColumnReq, 1000)
+	for i := range initCols {
+		initCols[i] = createTableColumnReq{Name: "c" + strconv.Itoa(i), Type: "int"}
+	}
+	wCapCreate := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables", writeTok, createTableReq{
+		Name:    "cap_boundary",
+		Columns: initCols,
+	})
+	if wCapCreate.Code != http.StatusCreated {
+		t.Fatalf("create cap_boundary status=%d body=%s", wCapCreate.Code, wCapCreate.Body.String())
+	}
+	var capCreated scopedTableDTO
+	if err := json.Unmarshal(wCapCreate.Body.Bytes(), &capCreated); err != nil {
+		t.Fatal(err)
+	}
+	// Add a struct with 23 children -> 1 + 23 = 24 nodes -> total 1024 nodes (exact boundary).
+	boundaryChildren := make([]createTableColumnReq, scopedMutationMaxColumns-len(initCols)-1)
+	for i := range boundaryChildren {
+		boundaryChildren[i] = createTableColumnReq{Name: "b" + strconv.Itoa(i), Type: "int", Nullable: boolPtr(true)}
+	}
+	wCapExact := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables/cap_boundary/alter", writeTok, alterTableReq{
+		TableUUID: capCreated.TableUUID,
+		Op:        "add_column",
+		Column: &createTableColumnReq{
+			Name:     "boundary_struct",
+			Type:     "struct",
+			Nullable: boolPtr(true),
+			Children: boundaryChildren,
+		},
+	})
+	if wCapExact.Code != http.StatusOK {
+		t.Fatalf("add_column reaching 1024 nodes status=%d body=%s", wCapExact.Code, wCapExact.Body.String())
+	}
+	// One more column (1025th node) must fail with 409 Conflict and leave the table at 1001 roots / 1024 nodes.
+	wCapOver := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables/cap_boundary/alter", writeTok, alterTableReq{
+		TableUUID: capCreated.TableUUID,
+		Op:        "add_column",
+		Column:    &createTableColumnReq{Name: "one_too_many", Type: "int", Nullable: boolPtr(true)},
+	})
+	scopedNamespaceWantCode(t, wCapOver, http.StatusConflict, "conflict")
+	wCapGet := scopedNamespaceCall(t, h, base+"/namespaces/reports/tables/cap_boundary", readOnlyTok)
+	if wCapGet.Code != http.StatusOK {
+		t.Fatalf("get cap_boundary after 409 status=%d body=%s", wCapGet.Code, wCapGet.Body.String())
+	}
+	var capAfter scopedTableDTO
+	if err := json.Unmarshal(wCapGet.Body.Bytes(), &capAfter); err != nil {
+		t.Fatal(err)
+	}
+	if len(capAfter.Columns) != len(initCols)+1 {
+		t.Fatalf("cap_boundary roots=%d want %d", len(capAfter.Columns), len(initCols)+1)
+	}
+
+	// 7. Oversized resulting schema on ADD is rejected with 400 BEFORE committing,
+	// so existing metadata GET remains 200 and unchanged.
+	bigComment := strings.Repeat("x", 140<<10)
+	wBigCreate := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables", writeTok, createTableReq{
+		Name:    "big_comment_tbl",
+		Columns: []createTableColumnReq{{Name: "a", Type: "string", Comment: bigComment}},
+	})
+	if wBigCreate.Code != http.StatusCreated {
+		t.Fatalf("create big_comment_tbl status=%d body=%s", wBigCreate.Code, wBigCreate.Body.String())
+	}
+	var bigCreated scopedTableDTO
+	if err := json.Unmarshal(wBigCreate.Body.Bytes(), &bigCreated); err != nil {
+		t.Fatal(err)
+	}
+	wBigAdd := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables/big_comment_tbl/alter", writeTok, alterTableReq{
+		TableUUID: bigCreated.TableUUID,
+		Op:        "add_column",
+		Column: &createTableColumnReq{
+			Name:     "b",
+			Type:     "list",
+			Nullable: boolPtr(true),
+			Children: []createTableColumnReq{
+				{Name: "element", Type: "string", Nullable: boolPtr(true), Comment: bigComment},
+			},
+		},
+	})
+	scopedNamespaceWantCode(t, wBigAdd, http.StatusBadRequest, "invalid_request")
+	wBigGet := scopedNamespaceCall(t, h, base+"/namespaces/reports/tables/big_comment_tbl", readOnlyTok)
+	if wBigGet.Code != http.StatusOK {
+		t.Fatalf("get big_comment_tbl after rejected oversized add status=%d body=%s", wBigGet.Code, wBigGet.Body.String())
+	}
+	var bigAfter scopedTableDTO
+	if err := json.Unmarshal(wBigGet.Body.Bytes(), &bigAfter); err != nil {
+		t.Fatal(err)
+	}
+	if len(bigAfter.Columns) != 1 || bigAfter.Columns[0].Name != "a" {
+		t.Fatalf("oversized add mutated big_comment_tbl: %d cols", len(bigAfter.Columns))
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -110,6 +111,7 @@ func (s *Server) alterScopedTable(w http.ResponseWriter, r *http.Request, target
 		scopedNamespaceRefusal(w, http.StatusBadRequest)
 		return
 	}
+	var addColumnNodes int
 	switch req.Op {
 	case "rename_table":
 		if !scopedIdentifierRe.MatchString(req.NewName) {
@@ -117,21 +119,16 @@ func (s *Server) alterScopedTable(w http.ResponseWriter, r *http.Request, target
 			return
 		}
 	case "add_column":
-		if req.Column == nil || !scopedIdentifierRe.MatchString(req.Column.Name) ||
-			strings.HasPrefix(strings.ToLower(req.Column.Name), "_hog") || !scopedColumnTypes[req.Column.Type] {
+		if req.Column == nil {
 			scopedNamespaceRefusal(w, http.StatusBadRequest)
 			return
 		}
-		if req.Column.Nullable != nil && !*req.Column.Nullable {
+		n, valid := validateScopedColumns([]createTableColumnReq{*req.Column}, true)
+		if !valid {
 			scopedNamespaceRefusal(w, http.StatusBadRequest)
 			return
 		}
-		if len(req.Column.TypeParams) > 0 {
-			if _, ok := parseScopedTypeParams(string(req.Column.TypeParams)); !ok {
-				scopedNamespaceRefusal(w, http.StatusBadRequest)
-				return
-			}
-		}
+		addColumnNodes = n
 	case "rename_column":
 		if !scopedIdentifierRe.MatchString(req.From) || !scopedIdentifierRe.MatchString(req.To) ||
 			strings.HasPrefix(strings.ToLower(req.To), "_hog") || req.From == req.To {
@@ -161,6 +158,101 @@ func (s *Server) alterScopedTable(w http.ResponseWriter, r *http.Request, target
 	if status := s.scopedNamespaceOwned(r.Context(), target.tenant, t, getManifest); status != 0 {
 		scopedNamespaceRefusal(w, status)
 		return
+	}
+
+	// For add_column, pre-read the live schema and verify that the resulting
+	// encoded table response fits within scopedTableResponseLimit before
+	// committing, fencing the write transaction on schema_version against races.
+	var observedSchemaVersion int64
+	if req.Op == "add_column" {
+		preArgs := make([]any, 0, 3+len(containmentArgsN))
+		preArgs = append(preArgs, target.catalog, target.namespace)
+		preArgs = append(preArgs, containmentArgsN...)
+		preArgs = append(preArgs, target.table)
+		preRes, _, err := t.SubmitTxCtx(r.Context(), TxRequest{
+			Stmts: []Statement{
+				{
+					SQL: fmt.Sprintf(`SELECT t.table_uuid, t.schema_version, t.next_field_id FROM meta AS m
+JOIN namespaces AS n ON 1 = 1
+JOIN tables AS t ON t.namespace_id = n.id
+WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
+  AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL
+  AND %s
+  AND t.name = ? COLLATE BINARY AND t.dropped_snapshot IS NULL
+LIMIT 1`, containmentClauseN),
+					Args: preArgs,
+				},
+				{
+					SQL: `SELECT c.field_id, c.parent_field_id, c.ordinal, c.name, c.type,
+       c.type_params_json, c.nullable, c.comment
+FROM columns AS c
+JOIN tables AS t ON c.table_id = t.id
+WHERE t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL
+  AND c.end_snapshot IS NULL
+ORDER BY c.parent_field_id IS NOT NULL, c.parent_field_id, c.ordinal, c.field_id`,
+					Args: []any{req.TableUUID},
+				},
+			},
+		})
+		if err != nil {
+			if isMissingScopedSchemaError(err) {
+				scopedNamespaceRefusal(w, http.StatusNotFound)
+			} else {
+				scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+			}
+			return
+		}
+		if len(preRes) != 2 || len(preRes[0].Rows) != 1 || len(preRes[0].Rows[0]) != 3 {
+			scopedNamespaceRefusal(w, http.StatusNotFound)
+			return
+		}
+		liveUUID, ok1 := preRes[0].Rows[0][0].(string)
+		schemaVer, ok2 := preRes[0].Rows[0][1].(int64)
+		nextFieldID, ok3 := preRes[0].Rows[0][2].(int64)
+		if !ok1 || !ok2 || !ok3 {
+			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+			return
+		}
+		if liveUUID != req.TableUUID {
+			scopedNamespaceRefusal(w, http.StatusConflict)
+			return
+		}
+		observedSchemaVersion = schemaVer
+		existingCols, ok := assembleScopedColumns(preRes[1].Rows)
+		if !ok {
+			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+			return
+		}
+		_, addDTOs := flattenScopedColumns([]createTableColumnReq{*req.Column}, nextFieldID)
+		var nextOrdinal int64
+		for _, col := range existingCols {
+			if col.Ordinal >= nextOrdinal {
+				nextOrdinal = col.Ordinal + 1
+			}
+		}
+		addDTOs[0].Ordinal = nextOrdinal
+		previewCols := make([]scopedColumnDTO, 0, len(existingCols)+1)
+		previewCols = append(previewCols, existingCols...)
+		previewCols = append(previewCols, addDTOs...)
+		maxInt := int64(math.MaxInt64)
+		preview, err := json.Marshal(scopedTableDTO{
+			NamespaceID:    math.MaxInt64,
+			Namespace:      target.namespace,
+			Containment:    &scopedNamespaceContainment{Field: rsa.predicateField, Value: math.MaxInt64},
+			TableID:        math.MaxInt64,
+			TableUUID:      req.TableUUID,
+			Name:           target.table,
+			ReadSnapshotID: math.MaxInt64,
+			Columns:        previewCols,
+			RecordCount:    &maxInt,
+			FileCount:      &maxInt,
+			FileSizeBytes:  &maxInt,
+			DeleteCount:    &maxInt,
+		})
+		if err != nil || len(preview) > scopedTableResponseLimit {
+			scopedNamespaceRefusal(w, http.StatusBadRequest)
+			return
+		}
 	}
 
 	// For set_column_type, pre-read the live column's current version and type so we can strictly
@@ -283,6 +375,11 @@ WHERE m.id = 1 AND t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NUL
 	case "add_column":
 		stmts = append(stmts,
 			Statement{
+				SQL:             `SELECT COUNT(*) FROM tables WHERE table_uuid = ? COLLATE BINARY AND dropped_snapshot IS NULL AND schema_version = ?`,
+				Args:            []any{req.TableUUID, observedSchemaVersion},
+				ExpectScalarInt: int64Ptr(1),
+			},
+			Statement{
 				SQL: `SELECT COUNT(*) FROM columns AS c JOIN tables AS t ON c.table_id = t.id
 WHERE t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL
   AND c.parent_field_id IS NULL AND c.name = ? COLLATE BINARY AND c.end_snapshot IS NULL`,
@@ -290,8 +387,8 @@ WHERE t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL
 				ExpectScalarInt: int64Ptr(0),
 			},
 			Statement{
-				SQL:             `SELECT CASE WHEN (SELECT COUNT(*) FROM columns AS c JOIN tables AS t ON c.table_id = t.id WHERE t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL AND c.parent_field_id IS NULL AND c.end_snapshot IS NULL) < ? THEN 1 ELSE 0 END`,
-				Args:            []any{req.TableUUID, int64(scopedMutationMaxColumns)},
+				SQL:             `SELECT CASE WHEN (SELECT COUNT(*) FROM columns AS c JOIN tables AS t ON c.table_id = t.id WHERE t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL AND c.end_snapshot IS NULL) + ? <= ? THEN 1 ELSE 0 END`,
+				Args:            []any{req.TableUUID, int64(addColumnNodes), int64(scopedMutationMaxColumns)},
 				ExpectScalarInt: int64Ptr(1),
 			},
 		)
@@ -385,30 +482,38 @@ WHERE m.id = 1 AND t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NUL
 			},
 		)
 	case "add_column":
-		var typeParamsArg any
-		if trimmed := bytes.TrimSpace(req.Column.TypeParams); len(trimmed) > 0 && string(trimmed) != "null" {
-			typeParamsArg = string(trimmed)
-		}
-		var commentArg any
-		if req.Column.Comment != "" {
-			commentArg = req.Column.Comment
-		}
+		flatAdd, _ := flattenScopedColumns([]createTableColumnReq{*req.Column}, 0)
+		count := int64(len(flatAdd))
 		stmts = append(stmts,
 			Statement{
-				SQL:            `UPDATE tables SET next_field_id = next_field_id + 1, schema_version = schema_version + 1 WHERE table_uuid = ? COLLATE BINARY AND dropped_snapshot IS NULL`,
-				Args:           []any{req.TableUUID},
+				SQL:            `UPDATE tables SET next_field_id = next_field_id + ?, schema_version = schema_version + 1 WHERE table_uuid = ? COLLATE BINARY AND dropped_snapshot IS NULL`,
+				Args:           []any{count, req.TableUUID},
 				ExpectAffected: int64Ptr(1),
 			},
-			Statement{
-				SQL: `INSERT INTO columns(table_id, field_id, parent_field_id, ordinal, name, type, type_params_json, nullable, comment, begin_snapshot)
-SELECT t.id, t.next_field_id - 1, NULL,
+		)
+		for _, col := range flatAdd {
+			fieldDelta := count - col.offset
+			if col.parentOffset < 0 {
+				stmts = append(stmts, Statement{
+					SQL: `INSERT INTO columns(table_id, field_id, parent_field_id, ordinal, name, type, type_params_json, nullable, comment, begin_snapshot)
+SELECT t.id, t.next_field_id - ?, NULL,
        COALESCE((SELECT MAX(ordinal) + 1 FROM columns WHERE table_id = t.id AND parent_field_id IS NULL AND end_snapshot IS NULL), 0),
-       ?, ?, ?, 1, ?, m.next_snapshot - 1
+       ?, ?, ?, ?, ?, m.next_snapshot - 1
 FROM meta AS m JOIN tables AS t ON 1 = 1
 WHERE m.id = 1 AND t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL`,
-				Args: []any{req.Column.Name, req.Column.Type, typeParamsArg, commentArg, req.TableUUID},
-			},
-		)
+					Args: []any{fieldDelta, col.name, col.colType, col.typeParamsArg, col.nullableInt, col.commentArg, req.TableUUID},
+				})
+			} else {
+				parentDelta := count - col.parentOffset
+				stmts = append(stmts, Statement{
+					SQL: `INSERT INTO columns(table_id, field_id, parent_field_id, ordinal, name, type, type_params_json, nullable, comment, begin_snapshot)
+SELECT t.id, t.next_field_id - ?, t.next_field_id - ?, ?, ?, ?, ?, ?, ?, m.next_snapshot - 1
+FROM meta AS m JOIN tables AS t ON 1 = 1
+WHERE m.id = 1 AND t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL`,
+					Args: []any{fieldDelta, parentDelta, col.ordinal, col.name, col.colType, col.typeParamsArg, col.nullableInt, col.commentArg, req.TableUUID},
+				})
+			}
+		}
 	case "rename_column":
 		stmts = append(stmts,
 			Statement{
