@@ -599,7 +599,7 @@ func (s *Server) createScopedTable(w http.ResponseWriter, r *http.Request, targe
 	var req createTableReq
 	if !decodeScopedJSONBody(w, r, &req) || !scopedIdentifierRe.MatchString(req.Name) ||
 		len(req.Columns) == 0 || len(req.Columns) > scopedMutationMaxColumns ||
-		len(req.AddFiles) > scopedScanMaxFiles ||
+		len(req.AddFiles) > scopedMutationMaxFiles ||
 		(req.ExpectedTableUUID != "" && (!req.Replace || !isCanonicalLowerUUID(req.ExpectedTableUUID))) {
 		scopedNamespaceRefusal(w, http.StatusBadRequest)
 		return
@@ -1223,10 +1223,10 @@ WHERE t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL AND ps.end_
 	}
 	if len(req.AddFiles) > 0 {
 		stmts = append(stmts,
-			// Keep total live files within scopedScanMaxFiles so head remains readable via scoped scan.
+			// Keep total live files within scopedTableMaxLiveFiles so table metadata stays bounded.
 			Statement{
 				SQL:             `SELECT CASE WHEN (SELECT COUNT(*) FROM files AS f JOIN tables AS t ON f.table_id = t.id WHERE t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL AND f.end_snapshot IS NULL) + ? <= ? THEN 1 ELSE 0 END`,
-				Args:            []any{req.TableUUID, int64(len(req.AddFiles)), int64(scopedScanMaxFiles)},
+				Args:            []any{req.TableUUID, int64(len(req.AddFiles)), int64(scopedTableMaxLiveFiles)},
 				ExpectScalarInt: int64Ptr(1),
 			},
 			// Prevent int64 overflow in tables.next_row_id and table_totals.

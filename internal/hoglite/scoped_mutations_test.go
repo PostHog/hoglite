@@ -765,3 +765,91 @@ func TestScopedMultiTeamLifecycle(t *testing.T) {
 		t.Fatalf("drop analytics status=%d body=%s", w.Code, w.Body.String())
 	}
 }
+
+func TestScopedCommitOver1000LiveFilesAndPagedScan(t *testing.T) {
+	f, s3fx, spy, _, tenant, srv := newScopedTableScanHarness(t)
+	spy.denyManifest.Store(true)
+	upgradeScopedMutationCatalog(t, tenant, true)
+	h := srv.Handler()
+	writeTok := scopedTableScanToken(t, f, s3fx, "42",
+		"ASIAEXAMPLEALICE0099", "secret-w42-big", "session-w42-big", func(c map[string]any) {
+			c["cat"] = map[string]any{readSessionTestCatalog: []string{"read", "write"}}
+			c["prd"] = map[string]any{"team_id": map[string]string{"42": "write"}}
+			grants := c["grants"].([]map[string]any)
+			grants[0]["prefix"] = "tables/team_id=42/"
+			grants[0]["actions"] = readSessionWriteActions
+		})
+	base := "/v1/t/" + readSessionTestTenant + "/metadata/v1/catalogs/" + readSessionTestCatalog
+
+	w := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables", writeTok, createTableReq{
+		Name:    "big_table",
+		Columns: []createTableColumnReq{{Name: "id", Type: "long"}},
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create big_table status=%d body=%s", w.Code, w.Body.String())
+	}
+	var tbl scopedTableDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &tbl); err != nil {
+		t.Fatal(err)
+	}
+
+	// Commit 3 batches of 500 files (1,500 live files total > 1,000 page limit).
+	snap := tbl.ReadSnapshotID
+	fileIdx := 0
+	for batch := 0; batch < 3; batch++ {
+		addFiles := make([]commitAddFileReq, 500)
+		for i := range addFiles {
+			fileIdx++
+			addFiles[i] = commitAddFileReq{
+				Path:          fmt.Sprintf("s3://example-customer/tables/team_id=42/big-%04d.parquet", fileIdx),
+				RecordCount:   10,
+				FileSizeBytes: 128,
+			}
+		}
+		w = scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables/big_table/commit", writeTok, commitTableReq{
+			TableUUID:      tbl.TableUUID,
+			BaseSnapshotID: snap,
+			AddFiles:       addFiles,
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("batch %d commit status=%d body=%s", batch, w.Code, w.Body.String())
+		}
+		var cr commitTableResp
+		if err := json.Unmarshal(w.Body.Bytes(), &cr); err != nil {
+			t.Fatal(err)
+		}
+		snap = cr.SnapshotID
+	}
+
+	// Read all 1,500 files back via paged scoped scan.
+	scanBase := fmt.Sprintf("%s/namespaces/reports/tables/big_table/scan?snapshot=%d&table_uuid=%s", base, snap, tbl.TableUUID)
+	var total int
+	var pages int
+	after := ""
+	for {
+		path := scanBase
+		if after != "" {
+			path += "&after=" + after
+		}
+		w = scopedNamespaceCall(t, h, path, writeTok)
+		if w.Code != http.StatusOK {
+			t.Fatalf("scan page %d status=%d body=%s", pages, w.Code, w.Body.String())
+		}
+		var dto scopedScanDTO
+		if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+			t.Fatal(err)
+		}
+		pages++
+		total += len(dto.Files)
+		if dto.NextAfter == "" {
+			break
+		}
+		after = dto.NextAfter
+		if pages > 5 {
+			t.Fatalf("pagination did not terminate after %d pages", pages)
+		}
+	}
+	if pages != 2 || total != 1500 {
+		t.Fatalf("got pages=%d total=%d, want pages=2 total=1500", pages, total)
+	}
+}

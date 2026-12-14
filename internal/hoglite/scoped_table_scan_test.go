@@ -118,6 +118,7 @@ func newScopedTableScanHarnessWithOpts(t *testing.T, mutateOpts func(*TenantOpts
 			path TEXT NOT NULL,
 			explicit_row_ids INTEGER NOT NULL DEFAULT 0
 		)`},
+		Statement{SQL: `CREATE INDEX IF NOT EXISTS files_scan ON files(table_id, row_id_start, id)`},
 		Statement{SQL: `CREATE TABLE dvs(
 			data_file_id INTEGER NOT NULL,
 			table_id INTEGER NOT NULL,
@@ -397,6 +398,15 @@ func TestScopedTableAndScanDefaultOffAndRequestShape(t *testing.T) {
 		scopedScanTestPath + "?snapshot=5&table_uuid=not-a-uuid",
 		scopedScanTestPath + "?snapshot=5&snapshot=5&table_uuid=" + scopedTestUUID1,
 		scopedScanTestPath + "?snapshot=5&table_uuid=" + scopedTestUUID1 + "&extra=1",
+		scopedScanTestPath + "?snapshot=5&table_uuid=" + scopedTestUUID1 + "&after=",
+		scopedScanTestPath + "?snapshot=5&table_uuid=" + scopedTestUUID1 + "&after=10",
+		scopedScanTestPath + "?snapshot=5&table_uuid=" + scopedTestUUID1 + "&after=0:0",
+		scopedScanTestPath + "?snapshot=5&table_uuid=" + scopedTestUUID1 + "&after=-1:1",
+		scopedScanTestPath + "?snapshot=5&table_uuid=" + scopedTestUUID1 + "&after=01:1",
+		scopedScanTestPath + "?snapshot=5&table_uuid=" + scopedTestUUID1 + "&after=0:01",
+		scopedScanTestPath + "?snapshot=5&table_uuid=" + scopedTestUUID1 + "&after=0:1:2",
+		scopedScanTestPath + "?snapshot=5&table_uuid=" + scopedTestUUID1 + "&after=0:1&after=0:2",
+		scopedScanTestPath + "?snapshot=5&table_uuid=" + scopedTestUUID1 + "&after=0:1&extra=1",
 		scopedScanTestPath + "?snapshot=5&&table_uuid=" + scopedTestUUID1,
 		scopedScanTestPath + "?snapshot=5&table_uuid=" + scopedTestUUID1 + "&",
 		scopedScanTestPath + "?snapshot=5;table_uuid=" + scopedTestUUID1,
@@ -753,27 +763,83 @@ func TestScopedTableAndScanExpiryOwnershipLossAndColdTenant(t *testing.T) {
 }
 
 func TestScopedTableAndScanBoundsAndColdSchema(t *testing.T) {
-	t.Run("scan_file_limit_1001_refused", func(t *testing.T) {
+	t.Run("scan_paginates_over_1000_files", func(t *testing.T) {
 		f, s3fx, spy, _, tenant, srv := newScopedTableScanHarness(t)
 		spy.denyManifest.Store(true)
 		h := srv.Handler()
 		token := scopedTableScanToken(t, f, s3fx, "42",
 			"ASIAEXAMPLEALICE0001", "secret-alice-lim", "session-alice-lim", nil)
-		// Insert 1001 visible files under a new table (id=201).
+		// Insert 2001 visible files under a new table (id=201), including tied row_id_start across a page boundary.
 		const bigUUID = "55555555-5555-4555-8555-555555555555"
 		stmts := []Statement{
 			{SQL: `INSERT INTO tables VALUES(201, 17, 'reports', 'many_files', ?, 1, NULL)`, Args: []any{bigUUID}},
 			{SQL: `INSERT INTO table_versions VALUES(201, 17, 'reports', 'many_files', 1, NULL)`},
 		}
-		for i := 1; i <= 1001; i++ {
+		for i := 1; i <= 2001; i++ {
+			rowStart := i
+			if i == 1000 || i == 1001 {
+				rowStart = 1000
+			}
 			stmts = append(stmts, Statement{
 				SQL:  `INSERT INTO files VALUES(?, 201, 1, NULL, 1, 64, 16, ?, 'none', 'parquet', ?, 0)`,
-				Args: []any{1000 + i, i, fmt.Sprintf("s3://example-customer/tables/team_id=42/f-%04d.parquet", i)},
+				Args: []any{1000 + i, rowStart, fmt.Sprintf("s3://example-customer/tables/team_id=42/f-%04d.parquet", i)},
 			})
 		}
-		scopedNamespaceWrite(t, tenant, "seed-1001-files", stmts...)
-		path := readSessionTestPath + "/tables/many_files/scan?snapshot=5&table_uuid=" + bigUUID
-		scopedNamespaceWantCode(t, scopedNamespaceCall(t, h, path, token), http.StatusServiceUnavailable, "unavailable")
+		scopedNamespaceWrite(t, tenant, "seed-2001-files", stmts...)
+		basePath := readSessionTestPath + "/tables/many_files/scan?snapshot=5&table_uuid=" + bigUUID
+
+		var allIDs []int64
+		var pages int
+		after := ""
+		for {
+			path := basePath
+			if after != "" {
+				path += "&after=" + after
+			}
+			w := scopedNamespaceCall(t, h, path, token)
+			if w.Code != http.StatusOK {
+				t.Fatalf("page %d status=%d body=%s", pages, w.Code, w.Body.String())
+			}
+			var dto scopedScanDTO
+			if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+				t.Fatal(err)
+			}
+			pages++
+			for _, f := range dto.Files {
+				allIDs = append(allIDs, f.DataFile.DataFileID)
+			}
+			if dto.NextAfter == "" {
+				break
+			}
+			after = dto.NextAfter
+			if pages > 10 {
+				t.Fatalf("pagination did not terminate after %d pages", pages)
+			}
+		}
+		if pages != 3 {
+			t.Fatalf("got %d pages, want 3", pages)
+		}
+		if len(allIDs) != 2001 {
+			t.Fatalf("got %d files, want 2001", len(allIDs))
+		}
+		for i, id := range allIDs {
+			want := int64(1001 + i)
+			if id != want {
+				t.Fatalf("file[%d] id=%d, want %d", i, id, want)
+			}
+		}
+		// Cursor past the last file returns an empty page with no next_after.
+		w := scopedNamespaceCall(t, h, basePath+"&after=2001:3001", token)
+		if w.Code != http.StatusOK {
+			t.Fatalf("tail page status=%d body=%s", w.Code, w.Body.String())
+		}
+		var tail scopedScanDTO
+		if err := json.Unmarshal(w.Body.Bytes(), &tail); err != nil {
+			t.Fatal(err)
+		}
+		if len(tail.Files) != 0 || tail.NextAfter != "" {
+			t.Fatalf("expected empty tail page without next_after, got %+v", tail)
+		}
 	})
 
 	t.Run("table_response_over_256kib_refused", func(t *testing.T) {
@@ -789,13 +855,13 @@ func TestScopedTableAndScanBoundsAndColdSchema(t *testing.T) {
 		scopedNamespaceWantCode(t, scopedNamespaceCall(t, h, scopedTableTestPath, token), http.StatusServiceUnavailable, "unavailable")
 	})
 
-	t.Run("scan_response_over_1mib_refused", func(t *testing.T) {
+	t.Run("scan_response_over_1mib_paginates_within_limit", func(t *testing.T) {
 		f, s3fx, spy, _, tenant, srv := newScopedTableScanHarness(t)
 		spy.denyManifest.Store(true)
 		h := srv.Handler()
 		token := scopedTableScanToken(t, f, s3fx, "42",
 			"ASIAEXAMPLEALICE0001", "secret-alice-1mb", "session-alice-1mb", nil)
-		// Insert 950 files with long (~1020-byte) keys so JSON exceeds 1 MiB while file count <= 1000.
+		// Insert 950 files with long (~1020-byte) keys so unsplit JSON exceeds 1 MiB while file count <= 1000.
 		const bigScanUUID = "66666666-6666-4666-8666-666666666666"
 		pad := strings.Repeat("p", 950)
 		stmts := []Statement{
@@ -809,8 +875,49 @@ func TestScopedTableAndScanBoundsAndColdSchema(t *testing.T) {
 			})
 		}
 		scopedNamespaceWrite(t, tenant, "seed-oversize-scan", stmts...)
-		path := readSessionTestPath + "/tables/huge_scan/scan?snapshot=5&table_uuid=" + bigScanUUID
-		scopedNamespaceWantCode(t, scopedNamespaceCall(t, h, path, token), http.StatusServiceUnavailable, "unavailable")
+		basePath := readSessionTestPath + "/tables/huge_scan/scan?snapshot=5&table_uuid=" + bigScanUUID
+		var got []int64
+		var pages int
+		after := ""
+		for {
+			path := basePath
+			if after != "" {
+				path += "&after=" + after
+			}
+			w := scopedNamespaceCall(t, h, path, token)
+			if w.Code != http.StatusOK {
+				t.Fatalf("page %d status=%d body=%s", pages, w.Code, w.Body.String())
+			}
+			if w.Body.Len() > scopedScanResponseLimit {
+				t.Fatalf("page %d exceeded %d bytes: got %d", pages, scopedScanResponseLimit, w.Body.Len())
+			}
+			var dto scopedScanDTO
+			if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+				t.Fatal(err)
+			}
+			pages++
+			for _, f := range dto.Files {
+				got = append(got, f.DataFile.DataFileID)
+			}
+			if dto.NextAfter == "" {
+				break
+			}
+			after = dto.NextAfter
+			if pages > 10 {
+				t.Fatalf("pagination did not terminate after %d pages", pages)
+			}
+		}
+		if pages < 2 {
+			t.Fatalf("expected >= 2 pages to stay under 1 MiB, got %d", pages)
+		}
+		if len(got) != 950 {
+			t.Fatalf("got %d files, want 950", len(got))
+		}
+		for i, id := range got {
+			if id != int64(3001+i) {
+				t.Fatalf("file[%d] id=%d, want %d", i, id, 3001+i)
+			}
+		}
 	})
 
 	t.Run("missing_schema_returns_404_without_init", func(t *testing.T) {
@@ -894,7 +1001,7 @@ func TestScopedTableAndScanBoundsAndColdSchema(t *testing.T) {
 			Statement{SQL: `INSERT INTO files VALUES(40, 203, 1, NULL, 1, 64, 16, 5, 'none', 'parquet', 's3://example-customer/tables/team_id=42/f40.parquet', 1)`},
 		)
 
-		// Verify SQLite materializes bounded files before joining dvs and does not use a temp B-tree sort.
+		// Verify SQLite materializes bounded files using files_scan before joining dvs and does not use a temp B-tree sort.
 		planArgs := []any{
 			readSessionTestCatalog, int64(5), int64(5),
 			"reports", "team_id", int64(42), int64(5), int64(5),
@@ -903,7 +1010,7 @@ func TestScopedTableAndScanBoundsAndColdSchema(t *testing.T) {
 			int64(5), int64(5), int64(5), int64(5), int64(5), int64(5),
 		}
 		planRes, _, err := tenant.SubmitTxCtx(context.Background(), TxRequest{
-			Stmts: []Statement{{SQL: "EXPLAIN QUERY PLAN " + fmt.Sprintf(scopedScanFilesSQLFmt, "((n.contained_field IS NULL AND n.contained_value IS NULL) OR (n.contained_field = ? COLLATE BINARY AND typeof(n.contained_value) = 'integer' AND n.contained_value IN (?)))"), Args: planArgs}},
+			Stmts: []Statement{{SQL: "EXPLAIN QUERY PLAN " + fmt.Sprintf(scopedScanFilesSQLFmt, "((n.contained_field IS NULL AND n.contained_value IS NULL) OR (n.contained_field = ? COLLATE BINARY AND typeof(n.contained_value) = 'integer' AND n.contained_value IN (?)))", ""), Args: planArgs}},
 		})
 		if err != nil || len(planRes) != 1 {
 			t.Fatalf("explain query plan failed: err=%v", err)
@@ -914,6 +1021,20 @@ func TestScopedTableAndScanBoundsAndColdSchema(t *testing.T) {
 		}
 		if !strings.Contains(planText.String(), "MATERIALIZE bounded") || strings.Contains(planText.String(), "USE TEMP B-TREE FOR ORDER BY") {
 			t.Fatalf("unexpected query plan:\n%s", planText.String())
+		}
+		pagedPlanArgs := append(append([]any{}, planArgs[:16]...), int64(20), int64(20), int64(5), int64(5), int64(5), int64(5))
+		pagedPlanRes, _, err := tenant.SubmitTxCtx(context.Background(), TxRequest{
+			Stmts: []Statement{{SQL: "EXPLAIN QUERY PLAN " + fmt.Sprintf(scopedScanFilesSQLFmt, "((n.contained_field IS NULL AND n.contained_value IS NULL) OR (n.contained_field = ? COLLATE BINARY AND typeof(n.contained_value) = 'integer' AND n.contained_value IN (?)))", "\n    AND (f.row_id_start, f.id) > (?, ?)"), Args: pagedPlanArgs}},
+		})
+		if err != nil || len(pagedPlanRes) != 1 {
+			t.Fatalf("explain paged query plan failed: err=%v", err)
+		}
+		var pagedPlanText strings.Builder
+		for _, r := range pagedPlanRes[0].Rows {
+			fmt.Fprintln(&pagedPlanText, r...)
+		}
+		if !strings.Contains(pagedPlanText.String(), "MATERIALIZE bounded") || strings.Contains(pagedPlanText.String(), "USE TEMP B-TREE FOR ORDER BY") {
+			t.Fatalf("unexpected paged query plan:\n%s", pagedPlanText.String())
 		}
 
 		path := readSessionTestPath + "/tables/unsorted_files/scan?snapshot=5&table_uuid=" + sortUUID

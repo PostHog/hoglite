@@ -22,7 +22,8 @@ const (
 	scopedScanResponseLimit  = 1 << 20
 	scopedListResponseLimit  = 256 << 10
 	scopedListMaxItems       = 1000
-	scopedScanMaxFiles       = 1000
+	scopedScanPageMaxFiles   = 1000
+	scopedTableMaxLiveFiles  = 100_000
 	scopedColumnMaxDepth     = 64
 )
 
@@ -49,17 +50,20 @@ const (
 )
 
 type scopedMetadataTarget struct {
-	kind          scopedMetadataKind
-	tenant        string
-	catalog       string
-	namespace     string
-	namespaceID   int64
-	table         string
-	after         string
-	snapshot      int64
-	tableUUID     string
-	includeTotals bool
-	path          string
+	kind            scopedMetadataKind
+	tenant          string
+	catalog         string
+	namespace       string
+	namespaceID     int64
+	table           string
+	after           string
+	hasScanAfter    bool
+	afterRowIDStart int64
+	afterDataFileID int64
+	snapshot        int64
+	tableUUID       string
+	includeTotals   bool
+	path            string
 }
 
 func (t scopedMetadataTarget) namespaceTarget() scopedNamespaceTarget {
@@ -121,6 +125,7 @@ type scopedScanDTO struct {
 	TableUUID      string              `json:"table_uuid"`
 	ReadSnapshotID int64               `json:"read_snapshot_id"`
 	Files          []scopedScanFileDTO `json:"files"`
+	NextAfter      string              `json:"next_after,omitempty"`
 }
 
 type scopedScanFileDTO struct {
@@ -437,19 +442,22 @@ func parseScopedMetadataTarget(r *http.Request) (scopedMetadataTarget, bool) {
 		if parts[12] != "scan" || r.Method != http.MethodGet || r.URL.RawQuery == "" || raw != path+"?"+r.URL.RawQuery {
 			return target, false
 		}
-		snapshot, tableUUID, ok := parseScopedScanQuery(r.URL.RawQuery)
+		snapshot, tableUUID, hasAfter, afterRowIDStart, afterDataFileID, ok := parseScopedScanQuery(r.URL.RawQuery)
 		if !ok {
 			return target, false
 		}
 		return scopedMetadataTarget{
-			kind:      scopedMetadataKindScan,
-			tenant:    tenant,
-			catalog:   catalog,
-			namespace: namespace,
-			table:     table,
-			snapshot:  snapshot,
-			tableUUID: tableUUID,
-			path:      path,
+			kind:            scopedMetadataKindScan,
+			tenant:          tenant,
+			catalog:         catalog,
+			namespace:       namespace,
+			table:           table,
+			hasScanAfter:    hasAfter,
+			afterRowIDStart: afterRowIDStart,
+			afterDataFileID: afterDataFileID,
+			snapshot:        snapshot,
+			tableUUID:       tableUUID,
+			path:            path,
 		}, true
 	default:
 		return target, false
@@ -536,41 +544,73 @@ func parseScopedListQuery(raw, path, rawQuery string, forceQuery bool) (string, 
 	return decoded, true
 }
 
-func parseScopedScanQuery(rawQuery string) (int64, string, bool) {
+func parseScopedScanQuery(rawQuery string) (int64, string, bool, int64, int64, bool) {
 	parts := strings.Split(rawQuery, "&")
-	if len(parts) != 2 {
-		return 0, "", false
+	if len(parts) != 2 && len(parts) != 3 {
+		return 0, "", false, 0, 0, false
 	}
 	var snapshot int64
 	var tableUUID string
-	var hasSnapshot, hasUUID bool
+	var afterRowIDStart, afterDataFileID int64
+	var hasSnapshot, hasUUID, hasAfter bool
 	for _, part := range parts {
 		k, v, found := strings.Cut(part, "=")
 		if !found || k == "" || v == "" {
-			return 0, "", false
+			return 0, "", false, 0, 0, false
 		}
 		switch k {
 		case "snapshot":
 			if hasSnapshot {
-				return 0, "", false
+				return 0, "", false, 0, 0, false
 			}
 			n, ok := parseCanonicalNonNegativeInt64(v)
 			if !ok {
-				return 0, "", false
+				return 0, "", false, 0, 0, false
 			}
 			snapshot = n
 			hasSnapshot = true
 		case "table_uuid":
 			if hasUUID || !isCanonicalLowerUUID(v) {
-				return 0, "", false
+				return 0, "", false, 0, 0, false
 			}
 			tableUUID = v
 			hasUUID = true
+		case "after":
+			if hasAfter {
+				return 0, "", false, 0, 0, false
+			}
+			rowIDStart, dataFileID, ok := parseScopedScanCursor(v)
+			if !ok {
+				return 0, "", false, 0, 0, false
+			}
+			afterRowIDStart = rowIDStart
+			afterDataFileID = dataFileID
+			hasAfter = true
 		default:
-			return 0, "", false
+			return 0, "", false, 0, 0, false
 		}
 	}
-	return snapshot, tableUUID, hasSnapshot && hasUUID
+	if !hasSnapshot || !hasUUID {
+		return 0, "", false, 0, 0, false
+	}
+	return snapshot, tableUUID, hasAfter, afterRowIDStart, afterDataFileID, true
+}
+
+func parseScopedScanCursor(raw string) (int64, int64, bool) {
+	rowPart, idPart, found := strings.Cut(raw, ":")
+	if !found || strings.Contains(idPart, ":") {
+		return 0, 0, false
+	}
+	rowIDStart, ok1 := parseCanonicalNonNegativeInt64(rowPart)
+	dataFileID, ok2 := parseCanonicalNonNegativeInt64(idPart)
+	if !ok1 || !ok2 || dataFileID <= 0 {
+		return 0, 0, false
+	}
+	return rowIDStart, dataFileID, true
+}
+
+func formatScopedScanCursor(f scopedScanFileDTO) string {
+	return strconv.FormatInt(f.DataFile.RowIDStart, 10) + ":" + strconv.FormatInt(f.DataFile.DataFileID, 10)
 }
 
 func parseCanonicalNonNegativeInt64(raw string) (int64, bool) {
@@ -915,7 +955,7 @@ func (s *Server) readScopedTable(w http.ResponseWriter, r *http.Request, target 
 	if target.includeTotals {
 		totalsArgs := make([]any, 0, len(args)+1)
 		totalsArgs = append(totalsArgs, args...)
-		totalsArgs = append(totalsArgs, int64(scopedScanMaxFiles+1))
+		totalsArgs = append(totalsArgs, int64(scopedScanPageMaxFiles+1))
 		stmts = append(stmts, Statement{SQL: fmt.Sprintf(scopedTableTotalsFilesSQLFmt, containmentClause), Args: totalsArgs})
 	}
 	results, _, err := t.SubmitTxCtx(r.Context(), TxRequest{Stmts: stmts})
@@ -966,7 +1006,7 @@ func (s *Server) readScopedTable(w http.ResponseWriter, r *http.Request, target 
 	var recordCount, fileCount, fileSizeBytes, deleteCount *int64
 	if target.includeTotals {
 		fileRows := results[2].Rows
-		if len(fileRows) <= scopedScanMaxFiles {
+		if len(fileRows) <= scopedScanPageMaxFiles {
 			var rc, fs, dc int64
 			fc := int64(len(fileRows))
 			for _, fr := range fileRows {
@@ -1178,14 +1218,12 @@ WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
   AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > ?)
 LIMIT 2`
 
-const scopedScanFilesSQLFmt = `WITH bounded AS MATERIALIZED (
-  SELECT f.id, f.table_id, f.path, f.file_format, f.record_count, f.file_size_bytes,
-         f.footer_size, f.row_id_start, f.stats_state, f.begin_snapshot, f.explicit_row_ids
+const scopedScanFilesSQLFmt = `WITH target AS MATERIALIZED (
+  SELECT t.id AS table_id
   FROM meta AS m
   JOIN namespaces AS n ON 1 = 1
   JOIN table_versions AS v ON v.namespace_id = n.id
   JOIN tables AS t ON t.id = v.table_id
-  JOIN files AS f ON f.table_id = t.id
   WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
     AND m.earliest_snapshot_id <= ? AND ? <= m.next_snapshot - 1
     AND n.name = ? COLLATE BINARY
@@ -1198,16 +1236,23 @@ const scopedScanFilesSQLFmt = `WITH bounded AS MATERIALIZED (
     AND (v.end_snapshot IS NULL OR v.end_snapshot > ?)
     AND t.created_snapshot <= ?
     AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > ?)
+  LIMIT 2
+),
+bounded AS MATERIALIZED (
+  SELECT f.id, f.table_id, f.path, f.file_format, f.record_count, f.file_size_bytes,
+         f.footer_size, f.row_id_start, f.stats_state, f.begin_snapshot, f.explicit_row_ids
+  FROM files AS f
+  WHERE f.table_id = (SELECT table_id FROM target WHERE (SELECT COUNT(*) FROM target) = 1)
     AND f.begin_snapshot <= ?
-    AND (f.end_snapshot IS NULL OR f.end_snapshot > ?)
+    AND (f.end_snapshot IS NULL OR f.end_snapshot > ?)%s
+  ORDER BY f.row_id_start, f.id
   LIMIT 1001
 )
 SELECT b.id, b.path, b.file_format, b.record_count, b.file_size_bytes,
        b.footer_size, b.row_id_start, b.stats_state, b.begin_snapshot, b.explicit_row_ids,
        d.delete_file_id, d.path, d.delete_count, d.file_size_bytes, d.begin_snapshot
 FROM bounded AS b
-LEFT JOIN dvs AS d ON (SELECT COUNT(*) FROM bounded) <= 1000
-  AND d.data_file_id = b.id
+LEFT JOIN dvs AS d ON d.data_file_id = b.id
   AND d.table_id = b.table_id
   AND d.begin_snapshot <= ?
   AND (d.end_snapshot IS NULL OR d.end_snapshot > ?)
@@ -1238,13 +1283,19 @@ func (s *Server) readScopedScan(w http.ResponseWriter, r *http.Request, target s
 		target.table, target.tableUUID,
 		snap, snap, snap, snap,
 	)
-	fileArgs := make([]any, 0, len(metaArgs)+6)
+	afterClause := ""
+	fileArgs := make([]any, 0, len(metaArgs)+8)
 	fileArgs = append(fileArgs, metaArgs...)
-	fileArgs = append(fileArgs, snap, snap, snap, snap, snap, snap)
+	fileArgs = append(fileArgs, snap, snap)
+	if target.hasScanAfter {
+		afterClause = "\n    AND (f.row_id_start, f.id) > (?, ?)"
+		fileArgs = append(fileArgs, target.afterRowIDStart, target.afterDataFileID)
+	}
+	fileArgs = append(fileArgs, snap, snap, snap, snap)
 	results, _, err := t.SubmitTxCtx(r.Context(), TxRequest{
 		Stmts: []Statement{
 			{SQL: fmt.Sprintf(scopedScanMetaSQLFmt, containmentClause), Args: metaArgs},
-			{SQL: fmt.Sprintf(scopedScanFilesSQLFmt, containmentClause), Args: fileArgs},
+			{SQL: fmt.Sprintf(scopedScanFilesSQLFmt, containmentClause, afterClause), Args: fileArgs},
 		},
 	})
 	if status := s.scopedNamespaceOwned(r.Context(), target.tenant, t, getManifest); status != 0 {
@@ -1290,7 +1341,7 @@ func (s *Server) readScopedScan(w http.ResponseWriter, r *http.Request, target s
 		return
 	}
 	fileRows := results[1].Rows
-	if len(fileRows) > scopedScanMaxFiles {
+	if len(fileRows) > scopedScanPageMaxFiles+1 {
 		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
 		return
 	}
@@ -1385,11 +1436,62 @@ func (s *Server) readScopedScan(w http.ResponseWriter, r *http.Request, target s
 		}
 		return cmp.Compare(a.DataFile.DataFileID, b.DataFile.DataFileID)
 	})
-	scopedMetadataReply(w, http.StatusOK, scopedScanDTO{
+	hasMore := len(files) > scopedScanPageMaxFiles
+	if hasMore {
+		files = files[:scopedScanPageMaxFiles]
+	}
+	dto := scopedScanDTO{
 		NamespaceID:    nsID,
 		Namespace:      nsName,
 		TableUUID:      tableUUID,
 		ReadSnapshotID: snap,
 		Files:          files,
-	}, scopedScanResponseLimit)
+	}
+	if hasMore && len(files) > 0 {
+		dto.NextAfter = formatScopedScanCursor(files[len(files)-1])
+	}
+	encoded, err := json.Marshal(dto)
+	if err != nil {
+		scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+		return
+	}
+	if len(encoded) > scopedScanResponseLimit {
+		if len(files) <= 1 {
+			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+			return
+		}
+		lo, hi := 1, len(files)-1
+		var best []byte
+		for lo <= hi {
+			mid := lo + (hi-lo)/2
+			candidate := scopedScanDTO{
+				NamespaceID:    nsID,
+				Namespace:      nsName,
+				TableUUID:      tableUUID,
+				ReadSnapshotID: snap,
+				Files:          files[:mid],
+				NextAfter:      formatScopedScanCursor(files[mid-1]),
+			}
+			b, merr := json.Marshal(candidate)
+			if merr != nil {
+				scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+				return
+			}
+			if len(b) <= scopedScanResponseLimit {
+				best = b
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		if best == nil {
+			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+			return
+		}
+		encoded = best
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(encoded)
 }
