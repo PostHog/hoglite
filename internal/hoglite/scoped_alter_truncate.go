@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -159,6 +160,101 @@ func (s *Server) alterScopedTable(w http.ResponseWriter, r *http.Request, target
 		return
 	}
 
+	// For add_column, pre-read the live schema and verify that the resulting
+	// encoded table response fits within scopedTableResponseLimit before
+	// committing, fencing the write transaction on schema_version against races.
+	var observedSchemaVersion int64
+	if req.Op == "add_column" {
+		preArgs := make([]any, 0, 3+len(containmentArgsN))
+		preArgs = append(preArgs, target.catalog, target.namespace)
+		preArgs = append(preArgs, containmentArgsN...)
+		preArgs = append(preArgs, target.table)
+		preRes, _, err := t.SubmitTxCtx(r.Context(), TxRequest{
+			Stmts: []Statement{
+				{
+					SQL: fmt.Sprintf(`SELECT t.table_uuid, t.schema_version, t.next_field_id FROM meta AS m
+JOIN namespaces AS n ON 1 = 1
+JOIN tables AS t ON t.namespace_id = n.id
+WHERE m.id = 1 AND m.name = ? COLLATE BINARY AND m.dropping = 0
+  AND n.name = ? COLLATE BINARY AND n.dropped_snapshot IS NULL
+  AND %s
+  AND t.name = ? COLLATE BINARY AND t.dropped_snapshot IS NULL
+LIMIT 1`, containmentClauseN),
+					Args: preArgs,
+				},
+				{
+					SQL: `SELECT c.field_id, c.parent_field_id, c.ordinal, c.name, c.type,
+       c.type_params_json, c.nullable, c.comment
+FROM columns AS c
+JOIN tables AS t ON c.table_id = t.id
+WHERE t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL
+  AND c.end_snapshot IS NULL
+ORDER BY c.parent_field_id IS NOT NULL, c.parent_field_id, c.ordinal, c.field_id`,
+					Args: []any{req.TableUUID},
+				},
+			},
+		})
+		if err != nil {
+			if isMissingScopedSchemaError(err) {
+				scopedNamespaceRefusal(w, http.StatusNotFound)
+			} else {
+				scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+			}
+			return
+		}
+		if len(preRes) != 2 || len(preRes[0].Rows) != 1 || len(preRes[0].Rows[0]) != 3 {
+			scopedNamespaceRefusal(w, http.StatusNotFound)
+			return
+		}
+		liveUUID, ok1 := preRes[0].Rows[0][0].(string)
+		schemaVer, ok2 := preRes[0].Rows[0][1].(int64)
+		nextFieldID, ok3 := preRes[0].Rows[0][2].(int64)
+		if !ok1 || !ok2 || !ok3 {
+			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+			return
+		}
+		if liveUUID != req.TableUUID {
+			scopedNamespaceRefusal(w, http.StatusConflict)
+			return
+		}
+		observedSchemaVersion = schemaVer
+		existingCols, ok := assembleScopedColumns(preRes[1].Rows)
+		if !ok {
+			scopedNamespaceRefusal(w, http.StatusServiceUnavailable)
+			return
+		}
+		_, addDTOs := flattenScopedColumns([]createTableColumnReq{*req.Column}, nextFieldID)
+		var nextOrdinal int64
+		for _, col := range existingCols {
+			if col.Ordinal >= nextOrdinal {
+				nextOrdinal = col.Ordinal + 1
+			}
+		}
+		addDTOs[0].Ordinal = nextOrdinal
+		previewCols := make([]scopedColumnDTO, 0, len(existingCols)+1)
+		previewCols = append(previewCols, existingCols...)
+		previewCols = append(previewCols, addDTOs...)
+		maxInt := int64(math.MaxInt64)
+		preview, err := json.Marshal(scopedTableDTO{
+			NamespaceID:    math.MaxInt64,
+			Namespace:      target.namespace,
+			Containment:    &scopedNamespaceContainment{Field: rsa.predicateField, Value: math.MaxInt64},
+			TableID:        math.MaxInt64,
+			TableUUID:      req.TableUUID,
+			Name:           target.table,
+			ReadSnapshotID: math.MaxInt64,
+			Columns:        previewCols,
+			RecordCount:    &maxInt,
+			FileCount:      &maxInt,
+			FileSizeBytes:  &maxInt,
+			DeleteCount:    &maxInt,
+		})
+		if err != nil || len(preview) > scopedTableResponseLimit {
+			scopedNamespaceRefusal(w, http.StatusBadRequest)
+			return
+		}
+	}
+
 	// For set_column_type, pre-read the live column's current version and type so we can strictly
 	// validate widening promotions and fence the write transaction against concurrent type changes.
 	var observedFieldID, observedBeginSnap int64
@@ -278,6 +374,11 @@ WHERE m.id = 1 AND t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NUL
 		}
 	case "add_column":
 		stmts = append(stmts,
+			Statement{
+				SQL:             `SELECT COUNT(*) FROM tables WHERE table_uuid = ? COLLATE BINARY AND dropped_snapshot IS NULL AND schema_version = ?`,
+				Args:            []any{req.TableUUID, observedSchemaVersion},
+				ExpectScalarInt: int64Ptr(1),
+			},
 			Statement{
 				SQL: `SELECT COUNT(*) FROM columns AS c JOIN tables AS t ON c.table_id = t.id
 WHERE t.table_uuid = ? COLLATE BINARY AND t.dropped_snapshot IS NULL

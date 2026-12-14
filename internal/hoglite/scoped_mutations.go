@@ -135,7 +135,7 @@ func validateScopedColumns(cols []createTableColumnReq, requireNullableForAdd bo
 			}
 
 			if isScalar {
-				if len(col.Children) > 0 {
+				if col.Children != nil {
 					return false
 				}
 				continue

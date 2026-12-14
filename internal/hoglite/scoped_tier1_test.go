@@ -872,4 +872,106 @@ func TestScopedNestedColumnsCreateAlterDrop(t *testing.T) {
 		Columns: []createTableColumnReq{{Name: "wide", Type: "struct", Children: wideChildren}},
 	})
 	scopedNamespaceWantCode(t, wTooWide, http.StatusBadRequest, "invalid_request")
+
+	// 5. Explicit `"children": []` on a scalar column is rejected on both CREATE and ADD.
+	wEmptyChildrenCreate := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables", writeTok,
+		json.RawMessage(`{"name":"bad_empty_children","columns":[{"name":"s","type":"string","children":[]}]}`))
+	scopedNamespaceWantCode(t, wEmptyChildrenCreate, http.StatusBadRequest, "invalid_request")
+	wEmptyChildrenAdd := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables/nested_items/alter", writeTok,
+		json.RawMessage(`{"table_uuid":"`+created.TableUUID+`","op":"add_column","column":{"name":"s2","type":"string","nullable":true,"children":[]}}`))
+	scopedNamespaceWantCode(t, wEmptyChildrenAdd, http.StatusBadRequest, "invalid_request")
+
+	// 6. Live ALTER column-node cap: a nested ADD bringing live nodes to exactly
+	// scopedMutationMaxColumns (1024) succeeds, and a subsequent ADD returns 409
+	// leaving the schema unchanged.
+	initCols := make([]createTableColumnReq, 1000)
+	for i := range initCols {
+		initCols[i] = createTableColumnReq{Name: "c" + strconv.Itoa(i), Type: "int"}
+	}
+	wCapCreate := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables", writeTok, createTableReq{
+		Name:    "cap_boundary",
+		Columns: initCols,
+	})
+	if wCapCreate.Code != http.StatusCreated {
+		t.Fatalf("create cap_boundary status=%d body=%s", wCapCreate.Code, wCapCreate.Body.String())
+	}
+	var capCreated scopedTableDTO
+	if err := json.Unmarshal(wCapCreate.Body.Bytes(), &capCreated); err != nil {
+		t.Fatal(err)
+	}
+	// Add a struct with 23 children -> 1 + 23 = 24 nodes -> total 1024 nodes (exact boundary).
+	boundaryChildren := make([]createTableColumnReq, scopedMutationMaxColumns-len(initCols)-1)
+	for i := range boundaryChildren {
+		boundaryChildren[i] = createTableColumnReq{Name: "b" + strconv.Itoa(i), Type: "int", Nullable: boolPtr(true)}
+	}
+	wCapExact := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables/cap_boundary/alter", writeTok, alterTableReq{
+		TableUUID: capCreated.TableUUID,
+		Op:        "add_column",
+		Column: &createTableColumnReq{
+			Name:     "boundary_struct",
+			Type:     "struct",
+			Nullable: boolPtr(true),
+			Children: boundaryChildren,
+		},
+	})
+	if wCapExact.Code != http.StatusOK {
+		t.Fatalf("add_column reaching 1024 nodes status=%d body=%s", wCapExact.Code, wCapExact.Body.String())
+	}
+	// One more column (1025th node) must fail with 409 Conflict and leave the table at 1001 roots / 1024 nodes.
+	wCapOver := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables/cap_boundary/alter", writeTok, alterTableReq{
+		TableUUID: capCreated.TableUUID,
+		Op:        "add_column",
+		Column:    &createTableColumnReq{Name: "one_too_many", Type: "int", Nullable: boolPtr(true)},
+	})
+	scopedNamespaceWantCode(t, wCapOver, http.StatusConflict, "conflict")
+	wCapGet := scopedNamespaceCall(t, h, base+"/namespaces/reports/tables/cap_boundary", readOnlyTok)
+	if wCapGet.Code != http.StatusOK {
+		t.Fatalf("get cap_boundary after 409 status=%d body=%s", wCapGet.Code, wCapGet.Body.String())
+	}
+	var capAfter scopedTableDTO
+	if err := json.Unmarshal(wCapGet.Body.Bytes(), &capAfter); err != nil {
+		t.Fatal(err)
+	}
+	if len(capAfter.Columns) != len(initCols)+1 {
+		t.Fatalf("cap_boundary roots=%d want %d", len(capAfter.Columns), len(initCols)+1)
+	}
+
+	// 7. Oversized resulting schema on ADD is rejected with 400 BEFORE committing,
+	// so existing metadata GET remains 200 and unchanged.
+	bigComment := strings.Repeat("x", 140<<10)
+	wBigCreate := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables", writeTok, createTableReq{
+		Name:    "big_comment_tbl",
+		Columns: []createTableColumnReq{{Name: "a", Type: "string", Comment: bigComment}},
+	})
+	if wBigCreate.Code != http.StatusCreated {
+		t.Fatalf("create big_comment_tbl status=%d body=%s", wBigCreate.Code, wBigCreate.Body.String())
+	}
+	var bigCreated scopedTableDTO
+	if err := json.Unmarshal(wBigCreate.Body.Bytes(), &bigCreated); err != nil {
+		t.Fatal(err)
+	}
+	wBigAdd := scopedMutationCall(t, h, http.MethodPost, base+"/namespaces/reports/tables/big_comment_tbl/alter", writeTok, alterTableReq{
+		TableUUID: bigCreated.TableUUID,
+		Op:        "add_column",
+		Column: &createTableColumnReq{
+			Name:     "b",
+			Type:     "list",
+			Nullable: boolPtr(true),
+			Children: []createTableColumnReq{
+				{Name: "element", Type: "string", Nullable: boolPtr(true), Comment: bigComment},
+			},
+		},
+	})
+	scopedNamespaceWantCode(t, wBigAdd, http.StatusBadRequest, "invalid_request")
+	wBigGet := scopedNamespaceCall(t, h, base+"/namespaces/reports/tables/big_comment_tbl", readOnlyTok)
+	if wBigGet.Code != http.StatusOK {
+		t.Fatalf("get big_comment_tbl after rejected oversized add status=%d body=%s", wBigGet.Code, wBigGet.Body.String())
+	}
+	var bigAfter scopedTableDTO
+	if err := json.Unmarshal(wBigGet.Body.Bytes(), &bigAfter); err != nil {
+		t.Fatal(err)
+	}
+	if len(bigAfter.Columns) != 1 || bigAfter.Columns[0].Name != "a" {
+		t.Fatalf("oversized add mutated big_comment_tbl: %d cols", len(bigAfter.Columns))
+	}
 }
