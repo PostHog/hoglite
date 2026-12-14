@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -25,12 +26,16 @@ import (
 	"github.com/google/uuid"
 )
 
-// AuthConfig enables offline verification using public keys only.
+// AuthConfig configures authentication on the API listener:
+//   - "off": disabled (rely on network isolation)
+//   - "token": static shared bearer secret (Token or TokenFile), generic DB auth
+//   - "enforce": offline JWT verification using public keys
 type AuthConfig struct {
-	Mode, Issuer, BackendID, JWKSFile, JWKSURL, UpstreamAudience string
-	ScopedNamespaceEnabled                                       bool
-	ScopedNamespacePredicateFields                               []string
-	ReadSession                                                  *ReadSessionConfig
+	Mode, Token, TokenFile                                 string
+	Issuer, BackendID, JWKSFile, JWKSURL, UpstreamAudience string
+	ScopedNamespaceEnabled                                 bool
+	ScopedNamespacePredicateFields                         []string
+	ReadSession                                            *ReadSessionConfig
 }
 
 type verificationKey struct {
@@ -38,8 +43,10 @@ type verificationKey struct {
 	alg string
 }
 
-// JWTAuth caches only public keys. The issuer is never consulted about tokens.
+// JWTAuth caches only public keys (or a static bearer token in "token" mode).
+// The issuer is never consulted about tokens.
 type JWTAuth struct {
+	staticToken               []byte
 	issuer, backend, upstream string
 	scopedNamespaceEnabled    bool
 	scopedNamespaceFields     map[string]bool
@@ -71,13 +78,35 @@ func NewJWTAuth(ctx context.Context, cfg AuthConfig) (*JWTAuth, error) {
 		return nil, err
 	}
 	if cfg.Mode == "" || cfg.Mode == "off" {
-		if cfg.Issuer != "" || cfg.BackendID != "" || cfg.JWKSFile != "" || cfg.JWKSURL != "" || cfg.UpstreamAudience != "" {
-			log.Print("warning: JWT authentication is off despite partial authentication configuration")
+		if cfg.Issuer != "" || cfg.BackendID != "" || cfg.JWKSFile != "" || cfg.JWKSURL != "" || cfg.UpstreamAudience != "" ||
+			cfg.Token != "" || cfg.TokenFile != "" {
+			log.Print("warning: authentication is off despite partial authentication configuration")
 		}
 		return nil, nil
 	}
+	if cfg.Mode == "token" {
+		if cfg.ScopedNamespaceEnabled || cfg.ReadSession != nil ||
+			cfg.Issuer != "" || cfg.BackendID != "" || cfg.JWKSFile != "" || cfg.JWKSURL != "" || cfg.UpstreamAudience != "" {
+			return nil, errors.New("token auth mode cannot be combined with JWT or scoped-namespace settings")
+		}
+		if (cfg.Token == "") == (cfg.TokenFile == "") {
+			return nil, errors.New("token auth mode requires exactly one of token or token file")
+		}
+		raw := cfg.Token
+		if cfg.TokenFile != "" {
+			b, err := os.ReadFile(cfg.TokenFile)
+			if err != nil {
+				return nil, fmt.Errorf("read auth token file: %w", err)
+			}
+			raw = strings.TrimSpace(string(b))
+		}
+		if raw == "" || strings.ContainsAny(raw, " \t\r\n") || len(raw) > maxTokenSize {
+			return nil, errors.New("auth token must be non-empty without whitespace")
+		}
+		return &JWTAuth{staticToken: []byte(raw), now: time.Now}, nil
+	}
 	if cfg.Mode != "enforce" {
-		return nil, errors.New("auth mode must be off or enforce")
+		return nil, errors.New("auth mode must be off, token, or enforce")
 	}
 	if !absoluteHTTPURL(cfg.Issuer) {
 		return nil, errors.New("auth issuer must be an absolute http(s) URL")
@@ -368,6 +397,7 @@ type requestAuthority struct {
 	token, tenant string
 	operator      bool
 	write         bool
+	anyTenant     bool
 }
 
 type authorityKey struct{}
@@ -375,6 +405,12 @@ type authorityKey struct{}
 var errUnsupportedAuthority = errors.New("verified authority is not supported")
 
 func (a *JWTAuth) verify(ctx context.Context, raw string) (*requestAuthority, error) {
+	if len(a.staticToken) > 0 {
+		if subtle.ConstantTimeCompare([]byte(raw), a.staticToken) != 1 {
+			return nil, errors.New("invalid bearer token")
+		}
+		return &requestAuthority{token: raw, operator: true, write: true, anyTenant: true}, nil
+	}
 	payload, err := metadataTokenPayload(raw, maxTokenSize)
 	if err != nil {
 		return nil, err
@@ -546,6 +582,9 @@ func (s *Server) authorize(r *http.Request) (*http.Request, int) {
 		}
 	}
 	r = r.WithContext(context.WithValue(r.Context(), authorityKey{}, a))
+	if a.anyTenant {
+		return r, 0
+	}
 	tid := r.PathValue("tid")
 	switch r.Pattern {
 	case "POST /v1/query-batch":

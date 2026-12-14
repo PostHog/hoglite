@@ -103,7 +103,9 @@ func main() {
 		usageEvery      = flag.Duration("usage-interval", 10*time.Second, "sample period of the per-tenant usage rates")
 		usageHalf       = flag.Duration("usage-half-life", time.Minute, "half-life of the decayed per-tenant usage rates")
 		interior        = flag.Bool("interior-reads", envBool("HL_INTERIOR_READS", false), "serve read-only /tx requests that set \"interior\" without the durability wait, fenced to this incarnation (default off; off serves them as ordinary parked reads, which is the rollback). Only for reads whose result decides a write of the same caller and is shown to no one")
-		authMode        = flag.String("auth-mode", envOr("HL_AUTH_MODE", "off"), "offline JWT authentication: off or enforce")
+		authMode        = flag.String("auth-mode", envOr("HL_AUTH_MODE", "off"), "API authentication: off, token, or enforce")
+		authToken       = flag.String("auth-token", envOr("HL_AUTH_TOKEN", ""), "static bearer token for auth-mode=token")
+		authTokenFile   = flag.String("auth-token-file", envOr("HL_AUTH_TOKEN_FILE", ""), "file containing static bearer token for auth-mode=token")
 		authIssuer      = flag.String("auth-issuer", envOr("HL_AUTH_ISSUER", ""), "trusted JWT issuer")
 		authBackend     = flag.String("auth-backend-id", envOr("HL_AUTH_BACKEND_ID", ""), "this backend's UUID")
 		authFile        = flag.String("auth-jwks-file", envOr("HL_AUTH_JWKS_FILE", ""), "public JWKS file")
@@ -141,7 +143,8 @@ func main() {
 		}
 	}
 	auth, err := hoglite.NewJWTAuth(context.Background(), hoglite.AuthConfig{
-		Mode: *authMode, Issuer: *authIssuer, BackendID: *authBackend, JWKSFile: *authFile, JWKSURL: *authURL,
+		Mode: *authMode, Token: *authToken, TokenFile: *authTokenFile,
+		Issuer: *authIssuer, BackendID: *authBackend, JWKSFile: *authFile, JWKSURL: *authURL,
 		UpstreamAudience: *authUpstream, ScopedNamespaceEnabled: *scopedNamespace,
 		ScopedNamespacePredicateFields: predicateFields, ReadSession: readSession,
 	})

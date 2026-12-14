@@ -920,3 +920,117 @@ func TestJWTAuthWarningsAreBoundedAndRedacted(t *testing.T) {
 		t.Fatal("refresh warning was unbounded or exposed private details")
 	}
 }
+
+func TestStaticTokenAuth(t *testing.T) {
+	ctx := context.Background()
+
+	// Validation: must provide exactly one of Token or TokenFile, no whitespace, no JWT/scoped flags.
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("file-secret-token\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for name, cfg := range map[string]AuthConfig{
+		"missing both":          {Mode: "token"},
+		"both set":              {Mode: "token", Token: "abc", TokenFile: tokenFile},
+		"internal whitespace":   {Mode: "token", Token: "abc def"},
+		"surrounding space":     {Mode: "token", Token: " abc "},
+		"combined with issuer":  {Mode: "token", Token: "abc", Issuer: "https://issuer.test"},
+		"combined with backend": {Mode: "token", Token: "abc", BackendID: authTestBackend},
+		"combined with scoped":  {Mode: "token", Token: "abc", ScopedNamespaceEnabled: true},
+		"missing file":          {Mode: "token", TokenFile: filepath.Join(t.TempDir(), "missing")},
+	} {
+		t.Run("reject_"+name, func(t *testing.T) {
+			if _, err := NewJWTAuth(ctx, cfg); err == nil {
+				t.Fatalf("expected error for %s", name)
+			}
+		})
+	}
+
+	// Token loaded from file trims trailing newline and authorizes any tenant / route.
+	fromFile, err := NewJWTAuth(ctx, AuthConfig{Mode: "token", TokenFile: tokenFile})
+	if err != nil {
+		t.Fatalf("token file auth: %v", err)
+	}
+	if a, err := fromFile.verify(ctx, "file-secret-token"); err != nil || !a.anyTenant || !a.operator || !a.write {
+		t.Fatalf("valid file token: %+v %v", a, err)
+	}
+	if _, err := fromFile.verify(ctx, "wrong-token"); err == nil {
+		t.Fatal("accepted wrong token")
+	}
+
+	// End-to-end HTTP checks on a real Server with static token auth.
+	direct, err := NewJWTAuth(ctx, AuthConfig{Mode: "token", Token: "shared-db-secret"})
+	if err != nil {
+		t.Fatalf("direct token auth: %v", err)
+	}
+	mgr := NewManager(NewFakeStore(), "fake", "token-auth-node", "standard", t.TempDir(), testOpts(), 1000, &Metrics{}, ControllerOpts{})
+	t.Cleanup(mgr.ShutdownAll)
+	srv := NewServer(mgr, nil).WithAuth(direct)
+
+	// Missing Authorization -> 401; wrong Bearer -> 401; valid Bearer -> authorized on any tenant & batch.
+	for _, tc := range []struct {
+		name    string
+		pattern string
+		path    string
+		tid     string
+		header  string
+		want    int
+	}{
+		{"missing header", "POST /v1/t/{tid}/query", "/v1/t/t1/query", "t1", "", http.StatusUnauthorized},
+		{"wrong scheme", "POST /v1/t/{tid}/query", "/v1/t/t1/query", "t1", "Basic abc", http.StatusUnauthorized},
+		{"wrong token", "POST /v1/t/{tid}/query", "/v1/t/t1/query", "t1", "Bearer nope", http.StatusUnauthorized},
+		{"valid tenant a", "POST /v1/t/{tid}/query", "/v1/t/tenant_a/query", "tenant_a", "Bearer shared-db-secret", 0},
+		{"valid tenant b tx", "POST /v1/t/{tid}/tx", "/v1/t/tenant_b/tx", "tenant_b", "Bearer shared-db-secret", 0},
+		{"valid batch", "POST /v1/query-batch", "/v1/query-batch", "", "Bearer shared-db-secret", 0},
+		{"valid operator route", "POST /v1/tenants", "/v1/tenants", "", "Bearer shared-db-secret", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", tc.path, nil)
+			r.Pattern = tc.pattern
+			if tc.tid != "" {
+				r.SetPathValue("tid", tc.tid)
+			}
+			if tc.header != "" {
+				r.Header.Set("Authorization", tc.header)
+			}
+			if _, status := srv.authorize(r); status != tc.want {
+				t.Fatalf("status = %d, want %d", status, tc.want)
+			}
+		})
+	}
+
+	// Verify /v1/healthz remains unauthenticated while protected routes return 401 without token.
+	h := srv.Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/v1/healthz = %d, want 200", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/t/t1/query", strings.NewReader(`{"sql":"SELECT 1"}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /query = %d, want 401", rec.Code)
+	}
+
+	// Valid static bearer token can create, write, query, and batch-query across multiple tenants.
+	doAuth := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer shared-db-secret")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+	for _, tid := range []string{"tenant_a", "tenant_b"} {
+		if rr := doAuth("PUT", "/v1/tenants/"+tid, `{}`); rr.Code != http.StatusOK {
+			t.Fatalf("PUT tenant %s = %d: %s", tid, rr.Code, rr.Body.String())
+		}
+		if rr := doAuth("POST", "/v1/t/"+tid+"/tx", `{"client":"c1","txid":"tx-`+tid+`","statements":[{"sql":"CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)"},{"sql":"INSERT INTO kv VALUES('who', ?)","args":["`+tid+`"]}]}`); rr.Code != http.StatusOK {
+			t.Fatalf("POST tx %s = %d: %s", tid, rr.Code, rr.Body.String())
+		}
+	}
+	if rr := doAuth("POST", "/v1/query-batch", `{"queries":[{"tenant":"tenant_a","sql":"SELECT v FROM kv"},{"tenant":"tenant_b","sql":"SELECT v FROM kv"}]}`); rr.Code != http.StatusOK {
+		t.Fatalf("POST /v1/query-batch = %d: %s", rr.Code, rr.Body.String())
+	} else if !strings.Contains(rr.Body.String(), "tenant_a") || !strings.Contains(rr.Body.String(), "tenant_b") {
+		t.Fatalf("unexpected batch response: %s", rr.Body.String())
+	}
+}
