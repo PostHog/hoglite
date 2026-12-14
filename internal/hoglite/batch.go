@@ -94,7 +94,7 @@ func (s *Server) handleQueryBatch(w http.ResponseWriter, r *http.Request) (int, 
 		return 400, apiError{Error: fmt.Sprintf("%d queries in one batch; at most %d", len(req.Queries), maxBatchQueries)}
 	}
 	// Validate the complete batch before ownership lookups or execution.
-	if a := authority(r); a != nil {
+	if a := authority(r); a != nil && !a.anyTenant {
 		for _, q := range req.Queries {
 			if q.Tenant != a.tenant {
 				return 403, apiError{Error: "batch tenant not authorized", Code: "refused"}
