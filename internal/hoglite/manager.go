@@ -25,25 +25,21 @@ func newInstanceID() string {
 }
 
 type Metrics struct {
-	Logger interface{ Printf(string, ...any) }
-	// ReadSessionLogger receives best-effort diagnostic logs for caller-session
-	// manifest reads. It must not share a lock with Logger so a stalled write
-	// cannot block daemon shutdown or lease heartbeat logs.
-	ReadSessionLogger interface{ Printf(string, ...any) }
-	Commits           atomic.Int64
-	Queries           atomic.Int64
-	DedupHits         atomic.Int64
-	SegPuts           atomic.Int64
-	SegBytes          atomic.Int64
-	Acquires          atomic.Int64
-	Checkpoints       atomic.Int64
-	Proxied           atomic.Int64
-	ProxyFails        atomic.Int64
-	Evictions         atomic.Int64
-	Sweeps            atomic.Int64
-	SweptObjects      atomic.Int64
-	AcquireWait       atomic.Int64 // ms spent waiting for leases
-	InflightSegs      atomic.Int64 // gauge: segment PUTs currently in flight
+	Logger       interface{ Printf(string, ...any) }
+	Commits      atomic.Int64
+	Queries      atomic.Int64
+	DedupHits    atomic.Int64
+	SegPuts      atomic.Int64
+	SegBytes     atomic.Int64
+	Acquires     atomic.Int64
+	Checkpoints  atomic.Int64
+	Proxied      atomic.Int64
+	ProxyFails   atomic.Int64
+	Evictions    atomic.Int64
+	Sweeps       atomic.Int64
+	SweptObjects atomic.Int64
+	AcquireWait  atomic.Int64 // ms spent waiting for leases
+	InflightSegs atomic.Int64 // gauge: segment PUTs currently in flight
 	// CreateRacesLost counts create-only claims that lost the manifest
 	// CAS to a peer that created the tenant first (the designed fence
 	// outcome of a cold-start race, not a fault).
@@ -52,11 +48,6 @@ type Metrics struct {
 	// included); QueryBatchItems counts the items they carried.
 	QueryBatches    atomic.Int64
 	QueryBatchItems atomic.Int64
-	// ReadSessionManifestReads counts tenant manifest reads completed with
-	// a verified caller AWS session. ReadSessionManifestErrors counts
-	// caller-session manifest reads that failed or expired.
-	ReadSessionManifestReads  atomic.Int64
-	ReadSessionManifestErrors atomic.Int64
 	// CommitEwmaUs is the EWMA of full commit latency (submit to durable
 	// ack) across the pod. It is the primary autoscaling signal: it rises
 	// as soon as S3 queueing starts, well before client-visible timeouts.
@@ -497,14 +488,12 @@ func (m *Manager) ownerLeaseLive(ctx context.Context, owner string) (bool, int64
 // Acquire returns the open tenant, acquiring or re-acquiring ownership as
 // needed. create=true creates the tenant when missing.
 func (m *Manager) Acquire(ctx context.Context, tid string, create bool) (*Tenant, error) {
-	return m.acquire(ctx, tid, create, "", nil)
+	return m.acquire(ctx, tid, create, nil)
 }
 
 // acquire lets an HTTP create confirm a live owner before waiting for its lease.
-// A nil callback preserves the normal takeover behavior. dataPath is stored
-// in the manifest of a tenant this call creates (Manifest.DataPath); it is
-// not compared against an existing tenant here, the server does that.
-func (m *Manager) acquire(ctx context.Context, tid string, create bool, dataPath string, confirmLiveOwner func(*Manifest) bool) (*Tenant, error) {
+// A nil callback preserves the normal takeover behavior.
+func (m *Manager) acquire(ctx context.Context, tid string, create bool, confirmLiveOwner func(*Manifest) bool) (*Tenant, error) {
 	if m.draining.Load() {
 		return nil, ErrClosed
 	}
@@ -575,7 +564,7 @@ func (m *Manager) acquire(ctx context.Context, tid string, create bool, dataPath
 			return nil, err
 		}
 		// leader finished; loop normally (tenant now exists or create failed)
-		return m.acquire(ctx, tid, create, dataPath, confirmLiveOwner)
+		return m.acquire(ctx, tid, create, confirmLiveOwner)
 	}
 	defer func() {
 		m.mu.Lock()
@@ -604,20 +593,7 @@ func (m *Manager) acquire(ctx context.Context, tid string, create bool, dataPath
 			if !create {
 				return nil, ErrNoTenant
 			}
-			if dataPath != "" {
-				// Run the overlap scan in the branch that is actually about
-				// to create a new manifest. Scanning earlier lets a tenant
-				// that existed during the pre-check and was deleted before
-				// this read bypass the scan and take another tenant's path.
-				otherTid, otherPath, oerr := otherDataPathOverlap(ctx, m.store, tid, dataPath)
-				if oerr != nil {
-					return nil, &dataPathOverlapScanError{err: oerr}
-				}
-				if otherTid != "" {
-					return nil, &dataPathOverlapError{tid: tid, want: dataPath, otherTid: otherTid, otherPath: otherPath}
-				}
-			}
-			t, err := m.createTenant(ctx, tid, "", dataPath)
+			t, err := m.createTenant(ctx, tid, "")
 			if errors.Is(err, errCreateLost) {
 				// a peer created it between our read and our CAS (every
 				// replica of a cold pool creates the same tenants at once).
@@ -702,7 +678,7 @@ func (m *Manager) acquire(ctx context.Context, tid string, create bool, dataPath
 }
 
 // createTenant makes a brand-new tenant.
-func (m *Manager) createTenant(ctx context.Context, tid, class, dataPath string) (*Tenant, error) {
+func (m *Manager) createTenant(ctx context.Context, tid, class string) (*Tenant, error) {
 	dir := filepath.Join(m.baseDir, "t", tid)
 	os.RemoveAll(dir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -717,7 +693,7 @@ func (m *Manager) createTenant(ctx context.Context, tid, class, dataPath string)
 		Epoch: 1, Gen: 1, Instance: iid, Owner: m.id, OwnerAddr: m.routeID,
 		OwnerUntilMs: time.Now().Add(m.opts.Lease).UnixMilli(),
 		BaseKey:      baseKey(m.prefix, tid, iid, 1, 1), Class: class,
-		UpdatedMs: time.Now().UnixMilli(), DataPath: dataPath,
+		UpdatedMs: time.Now().UnixMilli(),
 	}
 	t, err := openTenant(tid, dir, mf, "", m.store, m.prefix, m.id, m.routeID, m.opts, m.metrics, m)
 	if err == nil {
