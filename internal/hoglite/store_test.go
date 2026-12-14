@@ -157,3 +157,19 @@ func TestListShardsStopsOnFailure(t *testing.T) {
 		t.Fatalf("empty walk: %v, %v, %d pages", ids, err, p.pages.Load())
 	}
 }
+
+func TestLegacyDataPathManifestCompat(t *testing.T) {
+	mf := &Manifest{
+		Epoch:    1,
+		Gen:      1,
+		Instance: "inst1",
+		Format:   manifestFormatChain | manifestFlagDataPath, // 258
+		DataPath: "s3://legacy-bucket/catalog-1",
+	}
+	if err := checkManifestFormat("t1", mf); err != nil {
+		t.Fatalf("legacy format=258 manifest rejected: %v", err)
+	}
+	if got := manifestFormat(manifestFormatChain, mf); got != 258 {
+		t.Fatalf("manifestFormat preserved = %d, want 258", got)
+	}
+}

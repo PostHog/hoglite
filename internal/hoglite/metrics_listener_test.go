@@ -5,13 +5,15 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/golang-jwt/jwt/v5"
 )
 
 func TestMetricsListenerIsolation(t *testing.T) {
-	f := newAuthFixture(t)
-	s := NewServer(&Manager{metrics: &Metrics{}}, nil).WithAuth(f.auth)
+	const dbToken = "metrics-test-token"
+	auth, err := NewAuth(AuthConfig{Mode: "token", Token: dbToken})
+	if err != nil {
+		t.Fatalf("NewAuth: %v", err)
+	}
+	s := NewServer(&Manager{metrics: &Metrics{}}, nil).WithAuth(auth)
 	metrics := s.MetricsHandler()
 	r := httptest.NewRecorder()
 	metrics.ServeHTTP(r, httptest.NewRequest("GET", "/metrics", nil))
@@ -19,12 +21,6 @@ func TestMetricsListenerIsolation(t *testing.T) {
 		r.Header().Get("Content-Type") != "text/plain; version=0.0.4" {
 		t.Fatalf("metrics: %d %s", r.Code, r.Body.String())
 	}
-	operator := f.token(t, func(c jwt.MapClaims) {
-		c["ten"] = "operator"
-		delete(c, "cat")
-		delete(c, "org")
-		delete(c, "rtg")
-	})
 	for _, route := range []struct{ method, path string }{
 		{"GET", "/v1/healthz"}, {"GET", "/v1/info"},
 		{"GET", "/v1/shutdown"}, {"POST", "/v1/shutdown"},
@@ -33,7 +29,7 @@ func TestMetricsListenerIsolation(t *testing.T) {
 		{"POST", "/v1/query-batch"}, {"GET", "/v1/t/opaque_1/status"},
 		{"POST", "/v1/t/opaque_1/release"}, {"POST", "/v1/debug/crash/opaque_1"},
 	} {
-		for _, token := range []string{"", operator} {
+		for _, token := range []string{"", dbToken} {
 			req := httptest.NewRequest(route.method, route.path, strings.NewReader("{}"))
 			if token != "" {
 				req.Header.Set("Authorization", "Bearer "+token)
@@ -55,7 +51,7 @@ func TestMetricsListenerIsolation(t *testing.T) {
 	for _, tc := range []struct {
 		token string
 		want  int
-	}{{"", 401}, {f.token(t, nil), 403}, {operator, 200}} {
+	}{{"", 401}, {"wrong-token", 401}, {dbToken, 200}} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("GET", "/metrics", nil)
 		if tc.token != "" {

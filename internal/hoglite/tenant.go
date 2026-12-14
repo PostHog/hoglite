@@ -322,9 +322,6 @@ type Tenant struct {
 
 	mf   *Manifest
 	etag string
-	// dataPath is Manifest.DataPath at open. The manifest never changes it,
-	// so the HTTP goroutines read this copy instead of t.mf (actor-owned).
-	dataPath string
 
 	db       *sql.DB
 	roDB     *sql.DB // query_only read path; WAL allows concurrent readers
@@ -448,7 +445,6 @@ func openTenant(id string, dir string, mf *Manifest, etag string, store Backend,
 		ID: id, store: store, prefix: prefix, opts: opts, self: self, routeID: routeID, dir: dir, clock: clock,
 		dbPath: filepath.Join(dir, "db.sqlite"), walPath: filepath.Join(dir, "db.sqlite-wal"),
 		mf: mf, etag: etag, claimEpoch: mf.Epoch, claimInst: mf.Instance,
-		dataPath:    mf.DataPath,
 		incarnation: id + "/" + newInstanceID(),
 		segDone:     make(chan segDone, 256),
 		sem:         make(chan struct{}, opts.Inflight),
@@ -2240,7 +2236,7 @@ func (t *Tenant) Class() string {
 
 // DebugStatus returns actor internals for /status.
 func (t *Tenant) DebugStatus() map[string]any {
-	return withDataPath(map[string]any{
+	return map[string]any{
 		"tenant": t.ID, "gen": t.mf.Gen, "epoch": t.mf.Epoch,
 		"wal_submitted_bytes": t.submittedOff, "durable_watermark": t.durableOff,
 		"pending_acks": len(t.pending), "inflight_segments": len(t.segs),
@@ -2248,5 +2244,5 @@ func (t *Tenant) DebugStatus() map[string]any {
 		"format": manifestCodec(t.mf), "delta_chain": len(t.mf.Deltas),
 		"active_reads": t.readers.count(),
 		"usage":        t.usageStatus(),
-	}, t.dataPath)
+	}
 }
